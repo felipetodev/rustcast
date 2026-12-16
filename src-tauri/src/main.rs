@@ -42,7 +42,10 @@ fn main() {
                 (Discovery::start(devices.clone(), on_change), Proxy::start().await)
             });
             let favorites = Favorites::load(app.path().app_data_dir()?.join("favorites.json"));
-            app.manage(AppState::new(devices, discovery, proxy?, favorites));
+            let proxy = proxy?;
+            let watcher = handle.clone();
+            proxy.watch_adverts(Arc::new(move |stream, event| commands::on_advert_event(&watcher, stream, event)));
+            app.manage(AppState::new(devices, discovery, proxy, favorites));
 
             let window = WindowBuilder::new(app, "main")
                 .title("RustCast")

@@ -10,6 +10,8 @@ const state = {
   media: [],
   favorites: [],
   playback: null,
+  // The advert break on the TV, if any: { ends } in seconds since the Unix epoch.
+  advertBreak: null,
   page: { open: false, url: '', title: '', loading: false },
   selectedDevice: localStorage.getItem('device'),
   panelOpen: localStorage.getItem('panel') !== 'closed',
@@ -383,6 +385,14 @@ function buildPlayback(playback, seekable) {
       failed ? playback.error : STATE_LABELS[playback.state] || playback.state
     )
   );
+  box.append(
+    el('div', {
+      id: 'advert-break',
+      class: 'advert',
+      hidden: true,
+      title: 'Al terminar los anuncios, la señal se reinicia sola en el TV.',
+    })
+  );
   if (waiting) {
     box.append(el('div', { class: 'hint' }, 'Si es la primera vez, acepta la conexión en la pantalla del TV.'));
   }
@@ -466,7 +476,21 @@ function buildPlayback(playback, seekable) {
 
 let seekTouchedAt = 0;
 
+// The streamer's advert break, with the time the broadcaster says is left.
+function updateAdvertBreak() {
+  const notice = $('advert-break');
+  if (!notice) return;
+  const advert = state.advertBreak;
+  notice.hidden = !advert;
+  if (!advert) return;
+  const left = advert.ends ? Math.ceil(advert.ends - Date.now() / 1000) : null;
+  if (left === null) notice.textContent = 'Pausa publicitaria en curso';
+  else if (left > 0) notice.textContent = `Pausa publicitaria · este anuncio termina en unos ${left} s`;
+  else notice.textContent = 'Pausa publicitaria · cambiando de anuncio o terminando…';
+}
+
 function updateClock() {
+  updateAdvertBreak();
   const position = $('position');
   if (position) position.textContent = clock(currentPosition());
   const seek = $('seek');
@@ -511,6 +535,10 @@ listen('playback', ({ payload }) => {
   state.playbackAt = Date.now();
   renderPlayback();
 });
+listen('advert_break', ({ payload }) => {
+  state.advertBreak = payload;
+  updateAdvertBreak();
+});
 listen('page', ({ payload }) => {
   const wasOpen = state.page.open;
   state.page = payload;
@@ -525,6 +553,7 @@ listen('page', ({ payload }) => {
     media: snapshot.media,
     favorites: snapshot.favorites,
     playback: snapshot.playback,
+    advertBreak: snapshot.advert_break,
     page: snapshot.page,
     playbackAt: Date.now(),
   });

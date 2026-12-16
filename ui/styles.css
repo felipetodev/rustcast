@@ -491,6 +491,16 @@ body.panel-closed #panel {
   white-space: normal;
 }
 
+#playback .advert {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(255, 176, 32, 0.12);
+  color: #ffb020;
+  font-size: 12px;
+  font-weight: 600;
+}
+
 #playback .hint {
   margin-top: 6px;
   color: var(--muted);

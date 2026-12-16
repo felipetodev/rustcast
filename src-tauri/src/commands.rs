@@ -16,7 +16,7 @@ use crate::{
     favorites::{Favorite, Favorites},
     media::{self, DetectedMedia, MediaKind, MediaLibrary},
     playback::{Command, MediaSpec, PlaybackStatus, Session},
-    proxy::{debug_enabled, local_ip_towards, Proxy, StreamContext},
+    proxy::{debug_enabled, local_ip_towards, AdvertEvent, Proxy, StreamContext},
     sites,
 };
 
@@ -35,6 +35,11 @@ pub struct AppState {
     /// The TV, the video and the starting position (in seconds) of the latest
     /// cast, to be able to start it again.
     last_cast: Mutex<Option<(String, DetectedMedia, f64)>>,
+    /// The relay stream the TV is playing as one continuous download, and
+    /// what the TV was told to play: enough to start it again as it is.
+    linear_cast: Mutex<Option<(String, MediaSpec)>>,
+    /// The advert break being shown on the TV, if any.
+    advert_break: Mutex<Option<AdvertBreak>>,
     /// Bumped for every new session, so a session being replaced cannot
     /// overwrite the status of its successor.
     session_generation: AtomicU64,
@@ -52,6 +57,8 @@ impl AppState {
             session: Mutex::default(),
             playback: Mutex::default(),
             last_cast: Mutex::default(),
+            linear_cast: Mutex::default(),
+            advert_break: Mutex::default(),
             session_generation: AtomicU64::new(0),
         }
     }
@@ -66,10 +73,49 @@ impl AppState {
     }
 }
 
+/// An advert break in the stream on the TV.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AdvertBreak {
+    /// When it ends, in seconds since the Unix epoch, if the broadcaster says.
+    ends: Option<f64>,
+}
+
 // ---- Events sent to the interface ------------------------------------------
 
 pub fn emit_devices(app: &AppHandle) {
     let _ = app.emit("devices", app.state::<AppState>().devices.list());
+}
+
+fn set_advert_break(app: &AppHandle, advert_break: Option<AdvertBreak>) {
+    let state = app.state::<AppState>();
+    let mut current = state.advert_break.lock().unwrap();
+    if *current != advert_break {
+        *current = advert_break.clone();
+        let _ = app.emit("advert_break", advert_break);
+    }
+}
+
+/// Follows the adverts of the stream on the TV: shows the break in the
+/// interface and, when it ends, starts the TV again on the broadcast (TVs tend
+/// to stay black after the cut from advert to broadcast). Returns whether the
+/// TV is being started again.
+pub fn on_advert_event(app: &AppHandle, stream_id: &str, event: AdvertEvent) -> bool {
+    let state = app.state::<AppState>();
+    let playing = state.linear_cast.lock().unwrap().clone().filter(|(id, _)| id == stream_id);
+    let Some((_, spec)) = playing else { return false };
+    match event {
+        AdvertEvent::Started { ends } => {
+            set_advert_break(app, Some(AdvertBreak { ends }));
+            false
+        }
+        AdvertEvent::Ended => {
+            set_advert_break(app, None);
+            // The same address again: the relay carries on with the same
+            // broadcast session, now past the adverts.
+            let session = state.session.lock().unwrap();
+            session.as_ref().is_some_and(|session| session.is_alive() && session.send(Command::Load(spec)))
+        }
+    }
 }
 
 pub fn emit_media(app: &AppHandle) {
@@ -99,6 +145,7 @@ pub struct Snapshot {
     media: Vec<DetectedMedia>,
     favorites: Vec<Favorite>,
     playback: Option<PlaybackStatus>,
+    advert_break: Option<AdvertBreak>,
     page: PageState,
 }
 
@@ -110,6 +157,7 @@ pub fn get_state(state: State<'_, AppState>) -> Snapshot {
         media: state.media.list(),
         favorites: state.favorites.list(),
         playback: state.playback.lock().unwrap().clone(),
+        advert_break: state.advert_break.lock().unwrap().clone(),
         page: state.page.lock().unwrap().clone(),
     }
 }
@@ -243,6 +291,18 @@ pub async fn cast(
 pub async fn reconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let (device_id, item, started_at) = state.last_cast.lock().unwrap().clone().ok_or("No hay nada que reconectar.")?;
     let device = state.devices.get(&device_id).ok_or("Ese TV ya no está disponible en la red.")?;
+
+    // A live stream the relay is already following is picked up where it is:
+    // asking the site for it again starts a new viewing session, which on
+    // Twitch opens with another advert break. Unless that already failed.
+    let failed = state.playback.lock().unwrap().as_ref().is_none_or(|status| status.error.is_some());
+    let following = state.linear_cast.lock().unwrap().as_ref().map(|(_, spec)| spec.clone());
+    if let (Some(spec), false) = (following, failed) {
+        set_advert_break(&app, None);
+        load_on_tv(&app, &state, device, spec, true);
+        return Ok(());
+    }
+
     // Stream addresses expire: use the one the page offers now, if it still offers one.
     let item = state.media.current_version(&item).unwrap_or(item);
     // A video (not a live stream) carries on from where it was, or from where
@@ -257,7 +317,7 @@ pub async fn reconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(),
     start_cast(&app, &state, device, item, resume_at, true).await
 }
 
-/// `fresh` drops the connection to the TV, if there is one, instead of reusing it.
+/// Works out how to play `item` on `device` and starts it.
 async fn start_cast(
     app: &AppHandle,
     state: &AppState,
@@ -266,12 +326,25 @@ async fn start_cast(
     start_at: f64,
     fresh: bool,
 ) -> Result<(), String> {
-    let mut spec = prepare(state, &device, &item).await?;
+    let (mut spec, linear_stream) = prepare(state, &device, &item).await?;
     if !spec.live {
         spec.start_at = start_at;
     }
+    *state.linear_cast.lock().unwrap() = linear_stream.map(|stream| (stream, spec.clone()));
+    set_advert_break(app, None);
     *state.last_cast.lock().unwrap() = Some((device.id.clone(), item, spec.start_at));
+    load_on_tv(app, state, device, spec, fresh);
 
+    // The TV takes over: no need to keep playing (and downloading) it here too.
+    if let Ok(webview) = browser_webview(app) {
+        browser::pause_playback(&webview);
+    }
+    Ok(())
+}
+
+/// Tells the TV to play `spec`, connecting to it first if needed. `fresh`
+/// drops the connection to the TV, if there is one, instead of reusing it.
+fn load_on_tv(app: &AppHandle, state: &AppState, device: Device, spec: MediaSpec, fresh: bool) {
     {
         let mut session = state.session.lock().unwrap();
         let reusable =
@@ -301,16 +374,15 @@ async fn start_cast(
             session.send(Command::Load(spec));
         }
     }
-
-    // The TV takes over: no need to keep playing (and downloading) it here too.
-    if let Ok(webview) = browser_webview(app) {
-        browser::pause_playback(&webview);
-    }
-    Ok(())
 }
 
 /// Works out what URL and format to hand to this particular TV.
-async fn prepare(state: &AppState, device: &Device, item: &DetectedMedia) -> Result<MediaSpec, String> {
+/// Also returns the relay stream's id when the TV gets it as one continuous download.
+async fn prepare(
+    state: &AppState,
+    device: &Device,
+    item: &DetectedMedia,
+) -> Result<(MediaSpec, Option<String>), String> {
     let url = Url::parse(&item.url).map_err(|_| "La dirección del video no es válida.".to_owned())?;
     let local_ip = local_ip_towards(device.ip).map_err(|err| format!("No hay ruta de red hacia el TV: {err}"))?;
     let title = if item.title.is_empty() { item.site.clone() } else { item.title.clone() };
@@ -332,7 +404,7 @@ async fn prepare(state: &AppState, device: &Device, item: &DetectedMedia) -> Res
             match kind {
                 DeviceKind::Chromecast => {
                     let url = state.proxy.relay_url(local_ip, &stream, "stream.m3u8");
-                    Ok(spec(url, "application/x-mpegURL", probe.live, probe.fmp4))
+                    Ok((spec(url, "application/x-mpegURL", probe.live, probe.fmp4), None))
                 }
                 // DLNA TVs rarely play HLS: they get it as one continuous stream.
                 DeviceKind::Dlna if probe.encrypted => {
@@ -343,7 +415,8 @@ async fn prepare(state: &AppState, device: &Device, item: &DetectedMedia) -> Res
                     Err("Este video trae el sonido por separado y este TV no puede reproducirlo.".into())
                 }
                 DeviceKind::Dlna => {
-                    Ok(spec(state.proxy.linear_url(local_ip, &stream, "stream.ts"), "video/mpeg", true, false))
+                    let url = state.proxy.linear_url(local_ip, &stream, "stream.ts");
+                    Ok((spec(url, "video/mpeg", true, false), Some(stream)))
                 }
             }
         }
@@ -355,17 +428,24 @@ async fn prepare(state: &AppState, device: &Device, item: &DetectedMedia) -> Res
                     _ => ("video.mp4", "video/mp4"),
                 };
             let stream = state.proxy.register(item.context.clone(), url);
-            Ok(spec(state.proxy.relay_url(local_ip, &stream, name), content_type, false, false))
+            Ok((spec(state.proxy.relay_url(local_ip, &stream, name), content_type, false, false), None))
         }
         // DASH manifests cannot be relayed (yet); a Chromecast can fetch them itself.
-        (MediaKind::Dash, DeviceKind::Chromecast) => Ok(spec(item.url.clone(), "application/dash+xml", false, false)),
+        (MediaKind::Dash, DeviceKind::Chromecast) => {
+            Ok((spec(item.url.clone(), "application/dash+xml", false, false), None))
+        }
         (MediaKind::Dash, DeviceKind::Dlna) => Err("Este TV no puede reproducir streams DASH.".into()),
     }
 }
 
 /// Play, pause, seek, change volume, mute or stop what is on the TV.
 #[tauri::command]
-pub fn playback_control(state: State<'_, AppState>, action: String, value: Option<f64>) -> Result<(), String> {
+pub fn playback_control(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+    value: Option<f64>,
+) -> Result<(), String> {
     let session = state.session.lock().unwrap();
     let command = match (action.as_str(), value) {
         ("play", _) => Command::Play,
@@ -376,6 +456,8 @@ pub fn playback_control(state: State<'_, AppState>, action: String, value: Optio
         ("stop", _) => {
             drop(session);
             state.stop_playback();
+            *state.linear_cast.lock().unwrap() = None;
+            set_advert_break(&app, None);
             return Ok(());
         }
         _ => return Err(format!("Acción desconocida: {action}")),

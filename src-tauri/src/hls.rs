@@ -175,6 +175,11 @@ pub struct MediaPlaylist {
     pub ended: bool,
     /// Segments are encrypted and cannot simply be concatenated.
     pub encrypted: bool,
+    /// For each segment, whether it is an advert stitched into the broadcast
+    /// (Twitch marks them) rather than the broadcast itself.
+    pub adverts: Vec<bool>,
+    /// When the advert break under way ends, in seconds since the Unix epoch.
+    pub adverts_end: Option<f64>,
 }
 
 impl MediaPlaylist {
@@ -186,8 +191,22 @@ impl MediaPlaylist {
 
 pub fn parse_media_playlist(body: &str, base: &Url) -> MediaPlaylist {
     let mut playlist = MediaPlaylist { target_duration: 4.0, ..Default::default() };
+    // Twitch titles every segment with where it comes from: "live" or the advertiser.
+    let marks_adverts = body.contains(STITCHED_ADVERT);
+    let mut pending_advert = false;
     for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+        if let Some(value) = line.strip_prefix("#EXTINF:") {
+            let title = value.split_once(',').map_or("", |(_, title)| title.trim());
+            pending_advert = marks_adverts && !title.is_empty() && title != "live";
+        } else if let Some(attributes) =
+            line.strip_prefix("#EXT-X-DATERANGE:").filter(|line| line.contains(STITCHED_ADVERT))
+        {
+            let start = quoted_attribute(attributes, "START-DATE").and_then(|date| unix_time(&date));
+            let duration = attribute(attributes, "DURATION").and_then(|duration| duration.parse::<f64>().ok());
+            if let (Some(start), Some(duration)) = (start, duration) {
+                playlist.adverts_end = Some(playlist.adverts_end.unwrap_or(0.0).max(start + duration));
+            }
+        } else if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             playlist.media_sequence = value.trim().parse().unwrap_or(0);
         } else if let Some(value) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
             playlist.target_duration = value.trim().parse().unwrap_or(4.0);
@@ -200,10 +219,41 @@ pub fn parse_media_playlist(body: &str, base: &Url) -> MediaPlaylist {
         } else if line.starts_with("#EXT-X-ENDLIST") {
             playlist.ended = true;
         } else if !line.starts_with('#') {
-            playlist.segments.extend(base.join(line).ok());
+            if let Ok(segment) = base.join(line) {
+                playlist.segments.push(segment);
+                playlist.adverts.push(std::mem::take(&mut pending_advert));
+            }
         }
     }
     playlist
+}
+
+/// How Twitch labels the date range of an advert it stitched into a broadcast.
+const STITCHED_ADVERT: &str = "CLASS=\"twitch-stitched-ad\"";
+
+/// Value of an unquoted attribute (`NAME=value`) of a tag.
+fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+    attributes.split(',').find_map(|attribute| attribute.trim().strip_prefix(name)?.strip_prefix('='))
+}
+
+/// Seconds since the Unix epoch of a UTC date such as `2026-12-16T18:44:08.203Z`.
+fn unix_time(date: &str) -> Option<f64> {
+    let (day, time) = date.strip_suffix('Z')?.split_once('T')?;
+    let mut day = day.split('-').map(|part| part.parse::<i64>().ok());
+    let (year, month, day) = (day.next()??, day.next()??, day.next()??);
+    let mut time = time.split(':').map(|part| part.parse::<f64>().ok());
+    let (hours, minutes, seconds) = (time.next()??, time.next()??, time.next()??);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days since 1970-01-01, counting years from March so leap days come last.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days as f64 * 86_400.0 + hours * 3600.0 + minutes * 60.0 + seconds)
 }
 
 fn resolution_height(attributes: &str) -> Option<u32> {
@@ -360,6 +410,34 @@ mod tests {
         );
         let inits: Vec<&str> = (0..3).map(|index| spliced.init_for(index).unwrap().path()).collect();
         assert_eq!(inits, ["/live/show.mp4", "/live/advert.mp4", "/live/advert.mp4"]);
+    }
+
+    #[test]
+    fn spots_the_adverts_twitch_stitches_into_a_broadcast() {
+        let base = Url::parse("https://cdn.example.com/live/index.m3u8").unwrap();
+        let playlist = parse_media_playlist(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n\
+             #EXT-X-DATERANGE:ID=\"stitched-ad-1\",CLASS=\"twitch-stitched-ad\",START-DATE=\"2026-12-16T18:44:08.203Z\",DURATION=30.235,X-TV-TWITCH-AD-POD-LENGTH=\"1\"\n\
+             #EXTINF:2.000,Amazon|2474283100495.0\nad1.ts\n#EXTINF:2.000,Amazon|2474283100495.0\nad2.ts\n\
+             #EXT-X-DISCONTINUITY\n#EXTINF:2.000,live\nlive1.ts\n",
+            &base,
+        );
+        assert_eq!(playlist.adverts, [true, true, false]);
+        // 2026-12-16T18:44:08.203Z, plus the 30.235 seconds the break lasts.
+        assert_eq!(playlist.adverts_end, Some(1_797_446_648.203 + 30.235));
+
+        // Titles mean nothing in a playlist that does not announce adverts.
+        let plain = parse_media_playlist("#EXTM3U\n#EXTINF:2.000,Episode 1\na.ts\n", &base);
+        assert_eq!(plain.adverts, [false]);
+        assert_eq!(plain.adverts_end, None);
+    }
+
+    #[test]
+    fn reads_utc_dates() {
+        assert_eq!(unix_time("1970-01-01T00:00:00Z"), Some(0.0));
+        assert_eq!(unix_time("2000-02-29T12:00:00.5Z"), Some(951_825_600.5));
+        assert_eq!(unix_time("2026-12-16T18:44:08Z"), Some(1_797_446_648.0));
+        assert_eq!(unix_time("yesterday"), None);
     }
 
     #[test]

@@ -49,6 +49,9 @@ const LIVE_EDGE_SEGMENTS: usize = 3;
 /// A live stream that publishes nothing new for this long is considered over.
 /// Size of the pieces a repackaged segment is sent in: whole 188-byte packets.
 const REPACKAGED_CHUNK: usize = 188 * 348;
+/// How long the TV is given to come back for the broadcast after an advert
+/// break before the stream simply carries on.
+const ADVERT_RESTART_WAIT: Duration = Duration::from_secs(12);
 const LIVE_STALL_LIMIT: Duration = Duration::from_secs(60);
 const MAX_PLAYLIST_FAILURES: u32 = 5;
 
@@ -105,7 +108,23 @@ pub struct Proxy {
     token: String,
     http: reqwest::Client,
     streams: Mutex<Streams>,
+    advert_watcher: Mutex<Option<AdvertWatcher>>,
 }
+
+/// What happens with adverts in a stream a TV is playing through the relay.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AdvertEvent {
+    /// An advert break is being sent to the TV; `ends` is when the broadcaster
+    /// says it finishes (seconds since the Unix epoch), if it says.
+    Started { ends: Option<f64> },
+    /// The break is over and the broadcast is about to resume.
+    Ended,
+}
+
+/// Told about the adverts of the stream with the given id. Answering `true` to
+/// [`AdvertEvent::Ended`] means the TV is going to be restarted on the
+/// broadcast, so the relay holds the rest of the stream back for it.
+pub type AdvertWatcher = Arc<dyn Fn(&str, AdvertEvent) -> bool + Send + Sync>;
 
 impl Proxy {
     /// Starts the relay on a random port, reachable from the local network.
@@ -121,6 +140,7 @@ impl Proxy {
             token: uuid::Uuid::new_v4().simple().to_string(),
             http,
             streams: Mutex::default(),
+            advert_watcher: Mutex::default(),
         });
 
         let app = Router::new()
@@ -206,6 +226,15 @@ impl Proxy {
     }
 
     /// The stream a request refers to, if its token and id are valid.
+    pub fn watch_adverts(&self, watcher: AdvertWatcher) {
+        *self.advert_watcher.lock().unwrap() = Some(watcher);
+    }
+
+    fn report_adverts(&self, stream_id: &str, event: AdvertEvent) -> bool {
+        let watcher = self.advert_watcher.lock().unwrap().clone();
+        watcher.is_some_and(|watcher| watcher(stream_id, event))
+    }
+
     fn stream(&self, token: &str, id: &str) -> Option<Arc<Stream>> {
         if token != self.token {
             return None;
@@ -421,7 +450,8 @@ async fn linear(
         Some(playlist) if method == Method::GET => {
             // A small buffer: segments are downloaded only as fast as the TV consumes them.
             let (chunks, receiver) = mpsc::channel(8);
-            tokio::spawn(pump_segments(proxy.clone(), stream.clone(), source.playlist_url, playlist, chunks));
+            let pump = pump_segments(proxy.clone(), stream.clone(), stream_id, source.playlist_url, playlist, chunks);
+            tokio::spawn(pump);
             Body::from_stream(futures_util::stream::unfold(receiver, |mut receiver| async {
                 receiver.recv().await.map(|chunk| (chunk, receiver))
             }))
@@ -460,6 +490,7 @@ type Chunk = Result<Bytes, std::io::Error>;
 async fn pump_segments(
     proxy: Arc<Proxy>,
     stream: Arc<Stream>,
+    stream_id: String,
     playlist_url: Url,
     mut playlist: hls::MediaPlaylist,
     chunks: mpsc::Sender<Chunk>,
@@ -467,8 +498,15 @@ async fn pump_segments(
     let live_edge = |playlist: &hls::MediaPlaylist| {
         playlist.media_sequence + playlist.segments.len().saturating_sub(LIVE_EDGE_SEGMENTS) as u64
     };
-    // Sequence number of the next segment to send.
-    let mut next = if playlist.ended { playlist.media_sequence } else { live_edge(&playlist) };
+    // Sequence number of the next segment to send. An advert break that is
+    // already over is not worth starting on: join the broadcast after it.
+    let after_adverts = match playlist.adverts.iter().rposition(|advert| *advert) {
+        Some(last) if last + 1 < playlist.segments.len() => playlist.media_sequence + last as u64 + 1,
+        _ => 0,
+    };
+    let mut next = if playlist.ended { playlist.media_sequence } else { live_edge(&playlist).max(after_adverts) };
+    // The latest advert break reported, while one is being sent.
+    let mut advert_break: Option<Option<f64>> = None;
 
     let mut repackager = Repackager::default();
 
@@ -486,6 +524,18 @@ async fn pump_segments(
         let fresh = playlist.segments.iter().enumerate().skip((next - playlist.media_sequence) as usize);
         let mut sent_any = false;
         for (index, segment) in fresh {
+            if playlist.adverts.get(index).copied().unwrap_or(false) {
+                if advert_break != Some(playlist.adverts_end) {
+                    advert_break = Some(playlist.adverts_end);
+                    proxy.report_adverts(&stream_id, AdvertEvent::Started { ends: playlist.adverts_end });
+                }
+            } else if advert_break.take().is_some() && proxy.report_adverts(&stream_id, AdvertEvent::Ended) {
+                // TVs tend to choke on the cut back to the broadcast, so the TV
+                // is being restarted on it: wait for it to drop this connection.
+                if tokio::time::timeout(ADVERT_RESTART_WAIT, chunks.closed()).await.is_ok() {
+                    return;
+                }
+            }
             let sent = match playlist.init_for(index) {
                 // Fragmented MP4: TVs want a transport stream.
                 Some(init) => repackager.forward(&proxy, &stream.context, init, segment, &chunks).await,
