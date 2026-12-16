@@ -315,6 +315,8 @@ h2 {
 #panel {
   position: relative;
   flex: 0 0 var(--panel-width);
+  /* Long video titles must be cut short, not widen the panel. */
+  min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
