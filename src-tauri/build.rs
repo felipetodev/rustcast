@@ -16,6 +16,7 @@ fn main() {
         "clear_media",
         "cast",
         "playback_control",
+        "reconnect",
         "browser_report",
     ];
     tauri_build::try_build(

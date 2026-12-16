@@ -206,6 +206,14 @@ impl MediaLibrary {
         self.library.lock().unwrap().items.iter().find(|item| item.id == id).cloned()
     }
 
+    /// The version of a video currently on offer: the same entry, or the one
+    /// that renewed it (streams whose address expires are replaced over time).
+    pub fn current_version(&self, media: &DetectedMedia) -> Option<DetectedMedia> {
+        let library = self.library.lock().unwrap();
+        let renewed = |item: &&DetectedMedia| media.key.is_some() && item.key == media.key;
+        library.items.iter().find(renewed).or_else(|| library.items.iter().find(|item| item.id == media.id)).cloned()
+    }
+
     pub fn list(&self) -> Vec<DetectedMedia> {
         self.library.lock().unwrap().items.clone()
     }
@@ -343,6 +351,21 @@ mod tests {
 
         let urls: Vec<String> = library.list().into_iter().map(|item| item.url).collect();
         assert_eq!(urls, ["https://a.com/live.m3u8?token=new", "https://a.com/other.m3u8"]);
+    }
+
+    #[test]
+    fn finds_the_version_of_a_video_currently_on_offer() {
+        let library = MediaLibrary::default();
+        let keyed = |url: &str| DetectedMedia { key: Some("twitch:somebody".into()), ..media(url) };
+        let old = keyed("https://a.com/live.m3u8?token=old");
+        library.add(old.clone());
+        library.add(keyed("https://a.com/live.m3u8?token=new"));
+        assert_eq!(library.current_version(&old).unwrap().url, "https://a.com/live.m3u8?token=new");
+
+        let plain = media("https://a.com/video.mp4");
+        library.add(plain.clone());
+        assert_eq!(library.current_version(&plain).unwrap().url, plain.url);
+        assert!(library.current_version(&media("https://a.com/gone.mp4")).is_none());
     }
 
     #[test]

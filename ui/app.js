@@ -46,6 +46,7 @@ const ICONS = {
   play: 'M8 5l11 7-11 7z',
   pause: 'M8 5v14M16 5v14',
   stop: 'M7 7h10v10H7z',
+  refresh: 'M19 12a7 7 0 1 1-2.1-5M19 4v4h-4',
 };
 
 function host(url) {
@@ -385,7 +386,28 @@ function buildPlayback(playback, seekable) {
   if (waiting) {
     box.append(el('div', { class: 'hint' }, 'Si es la primera vez, acepta la conexión en la pantalla del TV.'));
   }
-  if (failed) return;
+
+  // Starts the same video again on a new connection, for when it got stuck.
+  const reconnect = el(
+    'button',
+    {
+      class: 'icon-button',
+      title: 'Reconectar: vuelve a pedir el video y a conectar con el TV',
+      'aria-label': 'Reconectar',
+      onclick: async () => {
+        reconnect.disabled = true;
+        reconnect.classList.add('busy');
+        await run('reconnect');
+        reconnect.disabled = false;
+        reconnect.classList.remove('busy');
+      },
+    },
+    icon(ICONS.refresh)
+  );
+  if (failed) {
+    box.append(el('div', { class: 'controls' }, reconnect));
+    return;
+  }
 
   const playing = playback.state === 'playing';
   const toggle = el(
@@ -404,7 +426,7 @@ function buildPlayback(playback, seekable) {
     { class: 'icon-button stop', title: 'Detener', 'aria-label': 'Detener', onclick: () => control('stop') },
     icon(ICONS.stop)
   );
-  const controls = el('div', { class: 'controls' }, toggle, stop);
+  const controls = el('div', { class: 'controls' }, toggle, stop, reconnect);
   if (playback.volume != null) {
     const volume = el('input', {
       id: 'volume',

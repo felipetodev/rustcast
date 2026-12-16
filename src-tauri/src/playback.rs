@@ -21,6 +21,8 @@ pub struct MediaSpec {
     pub live: bool,
     /// HLS with fragmented-MP4 segments instead of MPEG-TS.
     pub hls_fmp4: bool,
+    /// Where to start playing, in seconds; 0 is the beginning.
+    pub start_at: f64,
 }
 
 pub enum Command {
@@ -203,8 +205,14 @@ mod tests {
             }
             (false, _) => (proxy.relay_url(local_ip, &stream, "video.mp4"), "video/mp4", false),
         };
-        let media =
-            MediaSpec { url, content_type: content_type.into(), title: "RustCast test".into(), live, hls_fmp4: false };
+        let media = MediaSpec {
+            url,
+            content_type: content_type.into(),
+            title: "RustCast test".into(),
+            live,
+            hls_fmp4: false,
+            start_at: 0.0,
+        };
         println!("TV fetches: {}", media.url);
 
         let session = Session::start(

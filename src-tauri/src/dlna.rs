@@ -67,6 +67,8 @@ pub async fn run(device: Device, mut commands: mpsc::UnboundedReceiver<Command>,
     // What the TV has done with it so far.
     let mut started_loading = false;
     let mut played = false;
+    // Position to jump to once the TV starts playing (a reconnection resuming).
+    let mut resume_at: Option<f64> = None;
     let mut failed_polls = 0;
 
     loop {
@@ -80,6 +82,7 @@ pub async fn run(device: Device, mut commands: mpsc::UnboundedReceiver<Command>,
                         loaded_at = tokio::time::Instant::now();
                         started_loading = false;
                         played = false;
+                        resume_at = Some(media.start_at).filter(|position| *position > 0.0);
                         renderer.load(&media).await.map_err(|err| {
                             loaded = false;
                             eprintln!("[dlna] load failed: {err}");
@@ -146,6 +149,14 @@ pub async fn run(device: Device, mut commands: mpsc::UnboundedReceiver<Command>,
                             }
                             None => None,
                         };
+                        if played {
+                            if let Some(position) = resume_at.take() {
+                                let target = format_time(position);
+                                if let Err(err) = renderer.transport("Seek", &[("Unit", "REL_TIME"), ("Target", &target)]).await {
+                                    eprintln!("[dlna] cannot resume at {target}: {err}");
+                                }
+                            }
+                        }
 
                         let position = renderer.transport("GetPositionInfo", &[]).await.unwrap_or_default();
                         let volume = renderer.rendering("GetVolume", &[("Channel", "Master")]).await.ok();
@@ -315,6 +326,7 @@ mod tests {
             title: "Rock & Roll".into(),
             live: true,
             hls_fmp4: false,
+            start_at: 0.0,
         };
         let metadata = didl_metadata(&media);
         assert_eq!(xml_value(&metadata, "title").as_deref(), Some("Rock & Roll"));

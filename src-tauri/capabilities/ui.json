@@ -17,6 +17,7 @@
     "allow-remove-favorite",
     "allow-clear-media",
     "allow-cast",
-    "allow-playback-control"
+    "allow-playback-control",
+    "allow-reconnect"
   ]
 }

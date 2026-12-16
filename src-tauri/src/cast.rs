@@ -161,7 +161,7 @@ fn load_request(media: &MediaSpec, session_id: &str, request_id: i64) -> Value {
         "sessionId": session_id,
         "media": info,
         "autoplay": true,
-        "currentTime": 0,
+        "currentTime": media.start_at,
     })
 }
 
@@ -618,6 +618,7 @@ mod tests {
             title: "Final".into(),
             live: false,
             hls_fmp4: false,
+            start_at: 0.0,
         };
         assert!(session.send(Command::Load(media.clone())));
 
@@ -780,6 +781,7 @@ mod tests {
             title: "Partido".into(),
             live: true,
             hls_fmp4: true,
+            start_at: 0.0,
         };
         let request = load_request(&media, "s1", 3);
         assert_eq!(request["type"], "LOAD");

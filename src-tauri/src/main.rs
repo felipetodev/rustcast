@@ -114,6 +114,7 @@ fn main() {
             commands::clear_media,
             commands::cast,
             commands::playback_control,
+            commands::reconnect,
             commands::browser_report,
         ])
         .build(tauri::generate_context!())

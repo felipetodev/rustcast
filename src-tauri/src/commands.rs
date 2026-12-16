@@ -32,6 +32,9 @@ pub struct AppState {
     pub page: Mutex<PageState>,
     session: Mutex<Option<Session>>,
     playback: Mutex<Option<PlaybackStatus>>,
+    /// The TV, the video and the starting position (in seconds) of the latest
+    /// cast, to be able to start it again.
+    last_cast: Mutex<Option<(String, DetectedMedia, f64)>>,
     /// Bumped for every new session, so a session being replaced cannot
     /// overwrite the status of its successor.
     session_generation: AtomicU64,
@@ -48,6 +51,7 @@ impl AppState {
             page: Mutex::default(),
             session: Mutex::default(),
             playback: Mutex::default(),
+            last_cast: Mutex::default(),
             session_generation: AtomicU64::new(0),
         }
     }
@@ -229,14 +233,56 @@ pub async fn cast(
 ) -> Result<(), String> {
     let device = state.devices.get(&device_id).ok_or("Ese TV ya no está disponible en la red.")?;
     let item = state.media.get(&media_id).ok_or("Ese video ya no está disponible. Recarga la página.")?;
-    let spec = prepare(&state, &device, &item).await?;
+    start_cast(&app, &state, device, item, 0.0, false).await
+}
+
+/// Starts over what is on the TV: a new connection to the TV and a new request
+/// for the stream. For when either got stuck (a network hiccup, a streamer
+/// whose broadcast dropped and came back...).
+#[tauri::command]
+pub async fn reconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let (device_id, item, started_at) = state.last_cast.lock().unwrap().clone().ok_or("No hay nada que reconectar.")?;
+    let device = state.devices.get(&device_id).ok_or("Ese TV ya no está disponible en la red.")?;
+    // Stream addresses expire: use the one the page offers now, if it still offers one.
+    let item = state.media.current_version(&item).unwrap_or(item);
+    // A video (not a live stream) carries on from where it was, or from where
+    // it was asked to start if the TV had not got that far yet.
+    let resume_at = state
+        .playback
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|status| !status.live && status.duration.is_some())
+        .map_or(started_at, |status| status.position);
+    start_cast(&app, &state, device, item, resume_at, true).await
+}
+
+/// `fresh` drops the connection to the TV, if there is one, instead of reusing it.
+async fn start_cast(
+    app: &AppHandle,
+    state: &AppState,
+    device: Device,
+    item: DetectedMedia,
+    start_at: f64,
+    fresh: bool,
+) -> Result<(), String> {
+    let mut spec = prepare(state, &device, &item).await?;
+    if !spec.live {
+        spec.start_at = start_at;
+    }
+    *state.last_cast.lock().unwrap() = Some((device.id.clone(), item, spec.start_at));
 
     {
         let mut session = state.session.lock().unwrap();
-        let reusable = session.as_ref().is_some_and(|session| session.device_id == device.id && session.is_alive());
+        let reusable =
+            !fresh && session.as_ref().is_some_and(|session| session.device_id == device.id && session.is_alive());
         if !reusable {
-            if let Some(previous) = session.take() {
-                previous.stop();
+            match session.take() {
+                // The same TV is about to be told what to play: a "stop" from the
+                // connection being replaced could arrive after that and stop it.
+                Some(previous) if previous.device_id == device.id => drop(previous),
+                Some(previous) => previous.stop(),
+                None => {}
             }
             let generation = state.session_generation.fetch_add(1, Ordering::SeqCst) + 1;
             let app = app.clone();
@@ -257,7 +303,7 @@ pub async fn cast(
     }
 
     // The TV takes over: no need to keep playing (and downloading) it here too.
-    if let Ok(webview) = browser_webview(&app) {
+    if let Ok(webview) = browser_webview(app) {
         browser::pause_playback(&webview);
     }
     Ok(())
@@ -274,6 +320,7 @@ async fn prepare(state: &AppState, device: &Device, item: &DetectedMedia) -> Res
         title: title.clone(),
         live,
         hls_fmp4,
+        start_at: 0.0,
     };
 
     match (item.kind, device.kind) {

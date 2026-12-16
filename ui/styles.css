@@ -513,6 +513,16 @@ body.panel-closed #panel {
   background: var(--border);
 }
 
+#playback .controls .icon-button.busy svg {
+  animation: turn 0.9s linear infinite;
+}
+
+@keyframes turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 #playback .controls .icon-button.stop:hover {
   color: var(--danger);
 }
