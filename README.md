@@ -20,14 +20,6 @@ With [Homebrew](https://brew.sh):
 brew install --cask felipetodev/tap/rustcast
 ```
 
-Or by hand:
-
-1. Download the latest `RustCast_…_aarch64.dmg` from [Releases](https://github.com/felipetodev/rustcast/releases/latest).
-2. Open it and drag **RustCast** to Applications.
-3. RustCast is not notarized by Apple, so clear the download flag once (Homebrew does this for you):
-   `xattr -dr com.apple.quarantine /Applications/RustCast.app`
-4. Open it, allow access to the local network, open a site, play the video and press **Transmitir**.
-
 Requires macOS 11 or later on Apple Silicon.
 
 ## Build from source
@@ -37,12 +29,13 @@ newer (`brew install rust` or rustup).
 
 ```sh
 git clone https://github.com/felipetodev/rustcast && cd rustcast
-cargo install tauri-cli --locked
-cargo tauri build        # RustCast.app and a .dmg in src-tauri/target/release/bundle
-cargo tauri dev          # or run it in development
+cargo run --release
 ```
 
-`rustcast <address>` opens a page (or a direct `.m3u8`/`.mp4` link) at startup.
+To package `RustCast.app` and a `.dmg` into `target/release/bundle`, install the
+Tauri CLI (`cargo install tauri-cli --locked`) and run `cargo tauri build`.
+
+`cargo run --release -- <address>` opens a page (or a direct `.m3u8`/`.mp4` link) at startup.
 
 The first time you cast, the TV may ask whether to allow the connection: accept it
 on the TV. macOS will also ask to let RustCast find devices on your local network.

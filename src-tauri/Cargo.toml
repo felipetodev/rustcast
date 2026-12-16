@@ -29,8 +29,3 @@ if-addrs = "0.15"
 [dev-dependencies]
 # Self-signed certificate for the fake Cast receiver used in tests.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
-
-[profile.release]
-opt-level = "s"
-lto = "thin"
-strip = true
