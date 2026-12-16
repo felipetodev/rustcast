@@ -12,17 +12,34 @@ the stream, pick a TV on your network and send it there.
   a continuous MPEG-TS stream for DLNA TVs, which rarely support HLS.
 - **Favorites** for the sites you visit most.
 
-## Requirements
+## Install
 
-- macOS with the Xcode command line tools
-- [Rust](https://www.rust-lang.org/) 1.92 or newer (`brew install rust` or rustup)
-- The Tauri CLI: `cargo install tauri-cli --locked`
-
-## Running
+With [Homebrew](https://brew.sh):
 
 ```sh
-cargo tauri dev          # run in development
-cargo tauri build        # build RustCast.app and a .dmg into src-tauri/target/release/bundle
+brew install --cask felipetodev/tap/rustcast
+```
+
+Or by hand:
+
+1. Download the latest `RustCast_…_aarch64.dmg` from [Releases](https://github.com/felipetodev/rustcast/releases/latest).
+2. Open it and drag **RustCast** to Applications.
+3. RustCast is not notarized by Apple, so clear the download flag once (Homebrew does this for you):
+   `xattr -dr com.apple.quarantine /Applications/RustCast.app`
+4. Open it, allow access to the local network, open a site, play the video and press **Transmitir**.
+
+Requires macOS 11 or later on Apple Silicon.
+
+## Build from source
+
+Needs the Xcode command line tools and [Rust](https://www.rust-lang.org/) 1.92 or
+newer (`brew install rust` or rustup).
+
+```sh
+git clone https://github.com/felipetodev/rustcast && cd rustcast
+cargo install tauri-cli --locked
+cargo tauri build        # RustCast.app and a .dmg in src-tauri/target/release/bundle
+cargo tauri dev          # or run it in development
 ```
 
 `rustcast <address>` opens a page (or a direct `.m3u8`/`.mp4` link) at startup.
@@ -48,30 +65,6 @@ TVs download the video themselves, but sites usually only serve it to their own
 page. So the TV is pointed at a small relay inside RustCast, which requests the
 stream with the headers the site expects (Referer, Origin, cookies, User-Agent).
 The computer therefore has to stay awake, with RustCast open, while you watch.
-
-| Path | What it does |
-| --- | --- |
-| `src-tauri/src/discovery.rs` | mDNS and SSDP discovery |
-| `src-tauri/src/cast.rs` | Google Cast v2 sender (TLS + protobuf) |
-| `src-tauri/src/dlna.rs` | DLNA control point (SOAP) |
-| `src-tauri/src/proxy.rs`, `hls.rs` | The relay: header injection, HLS rewriting, HLS → continuous stream |
-| `src-tauri/src/browser.rs`, `inject.js` | Embedded browser and stream detection |
-| `src-tauri/src/media.rs`, `favorites.rs`, `commands.rs` | Detected videos, favorites, app commands |
-| `ui/` | The interface (plain HTML/CSS/JS, no build step) |
-
-Pages opened in the embedded browser are treated as untrusted: the only thing
-they can tell the app is "this page loaded this stream URL".
-
-## Testing
-
-```sh
-cd src-tauri
-cargo test                                             # unit and integration tests
-cargo test scan_network -- --ignored --nocapture       # list the TVs on your network
-cargo test play_on_tv -- --ignored --nocapture         # play a test stream on a real TV
-```
-
-Set `RUSTCAST_DEBUG=1` to log what the TV requests from the relay.
 
 ## Limitations
 
