@@ -3,6 +3,8 @@
 
 mod devices;
 mod discovery;
+mod hls;
+mod proxy;
 
 use tauri::{webview::WebviewBuilder, window::WindowBuilder, LogicalPosition, LogicalSize, WebviewUrl};
 
