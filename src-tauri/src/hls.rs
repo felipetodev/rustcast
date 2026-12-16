@@ -46,6 +46,11 @@ pub struct PlaylistInfo {
     pub is_master: bool,
     /// Variant playlists referenced by a master playlist.
     pub variants: Vec<Variant>,
+    /// Playlists of the alternative renditions (audio tracks, subtitles) of a
+    /// master playlist. They are parts of the same video, not videos.
+    pub renditions: Vec<Url>,
+    /// Audio groups whose sound comes in a playlist of its own.
+    pub separate_audio_groups: Vec<String>,
     /// Tallest video resolution announced by a master playlist.
     pub max_height: Option<u32>,
     /// A media playlist without an end marker is a live stream.
@@ -60,6 +65,8 @@ pub struct Variant {
     pub url: Url,
     pub bandwidth: u64,
     pub height: Option<u32>,
+    /// Audio group this variant plays along with, if any.
+    pub audio_group: Option<String>,
 }
 
 impl PlaylistInfo {
@@ -73,6 +80,14 @@ impl PlaylistInfo {
             .max_by_key(|variant| variant.bandwidth)
             .or_else(|| self.variants.iter().min_by_key(|variant| variant.bandwidth))
     }
+
+    /// Whether the best variant carries only the picture, with its sound in a
+    /// separate playlist that a player has to fetch and play alongside.
+    pub fn has_separate_audio(&self) -> bool {
+        self.best_variant()
+            .and_then(|variant| variant.audio_group.as_ref())
+            .is_some_and(|group| self.separate_audio_groups.contains(group))
+    }
 }
 
 pub fn looks_like_playlist(text: &str) -> bool {
@@ -82,21 +97,29 @@ pub fn looks_like_playlist(text: &str) -> bool {
 pub fn inspect_playlist(body: &str, base: &Url) -> PlaylistInfo {
     let mut info = PlaylistInfo::default();
     let mut ended = false;
-    let mut pending_variant: Option<(u64, Option<u32>)> = None;
+    let mut pending_variant: Option<(u64, Option<u32>, Option<String>)> = None;
 
     for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if let Some(attributes) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             info.is_master = true;
             let height = resolution_height(attributes);
             info.max_height = info.max_height.max(height);
-            pending_variant = Some((bandwidth(attributes), height));
+            pending_variant = Some((bandwidth(attributes), height, quoted_attribute(attributes, "AUDIO")));
+        } else if let Some(attributes) = line.strip_prefix("#EXT-X-MEDIA:") {
+            let Some(url) = quoted_attribute(attributes, "URI").and_then(|uri| base.join(&uri).ok()) else {
+                continue;
+            };
+            info.renditions.push(url);
+            if attributes.contains("TYPE=AUDIO") {
+                info.separate_audio_groups.extend(quoted_attribute(attributes, "GROUP-ID"));
+            }
         } else if line.starts_with("#EXT-X-MAP:") {
             info.fmp4 = true;
         } else if line.starts_with("#EXT-X-ENDLIST") {
             ended = true;
         } else if !line.starts_with('#') {
-            if let Some((bandwidth, height)) = pending_variant.take() {
-                info.variants.extend(base.join(line).ok().map(|url| Variant { url, bandwidth, height }));
+            if let Some((bandwidth, height, audio_group)) = pending_variant.take() {
+                info.variants.extend(base.join(line).ok().map(|url| Variant { url, bandwidth, height, audio_group }));
             } else {
                 let path = line.split(['?', '#']).next().unwrap_or(line).to_ascii_lowercase();
                 if path.ends_with(".m4s") || path.ends_with(".mp4") || path.ends_with(".cmfv") {
@@ -108,6 +131,22 @@ pub fn inspect_playlist(body: &str, base: &Url) -> PlaylistInfo {
 
     info.live = !info.is_master && !ended;
     info
+}
+
+/// Value of a quoted attribute (`NAME="value"`) of a tag.
+fn quoted_attribute(attributes: &str, name: &str) -> Option<String> {
+    let marker = format!("{name}=\"");
+    let mut search = attributes;
+    loop {
+        let start = search.find(&marker)?;
+        // `URI=` must not match inside another name such as `FOO-URI=`.
+        let at_boundary = start == 0 || search[..start].ends_with(',');
+        let value = &search[start + marker.len()..];
+        if at_boundary {
+            return value.split('"').next().map(str::to_owned);
+        }
+        search = value;
+    }
 }
 
 fn bandwidth(attributes: &str) -> u64 {
@@ -219,10 +258,45 @@ mod tests {
         assert_eq!(
             info.variants,
             [
-                Variant { url: base.join("1080/index.m3u8").unwrap(), bandwidth: 6_000_000, height: Some(1080) },
-                Variant { url: base.join("720/index.m3u8").unwrap(), bandwidth: 3_000_000, height: Some(720) },
+                Variant {
+                    url: base.join("1080/index.m3u8").unwrap(),
+                    bandwidth: 6_000_000,
+                    height: Some(1080),
+                    audio_group: None
+                },
+                Variant {
+                    url: base.join("720/index.m3u8").unwrap(),
+                    bandwidth: 3_000_000,
+                    height: Some(720),
+                    audio_group: None
+                },
             ]
         );
+    }
+
+    #[test]
+    fn notices_sound_delivered_in_a_playlist_of_its_own() {
+        let base = Url::parse("https://video.example/pl/master.m3u8").unwrap();
+        let separate = inspect_playlist(
+            "#EXTM3U\n\
+             #EXT-X-MEDIA:NAME=\"Audio\",TYPE=AUDIO,GROUP-ID=\"audio-128000\",AUTOSELECT=YES,URI=\"/pl/mp4a/128000/a.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=5842902,RESOLUTION=1920x1080,CODECS=\"mp4a.40.2,avc1.640032\",AUDIO=\"audio-128000\"\n\
+             /pl/avc1/1920x1080/v.m3u8\n",
+            &base,
+        );
+        assert!(separate.has_separate_audio());
+        assert_eq!(separate.renditions, [Url::parse("https://video.example/pl/mp4a/128000/a.m3u8").unwrap()]);
+
+        // A rendition without a playlist of its own is inside the variant's segments.
+        let muxed = inspect_playlist(
+            "#EXTM3U\n\
+             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",DEFAULT=YES\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,AUDIO=\"aac\"\n\
+             720.m3u8\n",
+            &base,
+        );
+        assert!(!muxed.has_separate_audio());
+        assert!(muxed.renditions.is_empty());
     }
 
     #[test]

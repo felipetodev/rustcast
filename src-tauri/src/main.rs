@@ -12,6 +12,7 @@ mod hls;
 mod media;
 mod playback;
 mod proxy;
+mod sites;
 
 use std::sync::Arc;
 

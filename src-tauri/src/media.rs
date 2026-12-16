@@ -77,7 +77,10 @@ pub struct HlsProbe {
     pub fmp4: bool,
     pub encrypted: bool,
     pub height: Option<u32>,
-    /// Quality variants of a master playlist; they are the same video.
+    /// The sound comes in a playlist of its own, separate from the picture.
+    pub separate_audio: bool,
+    /// Quality variants and audio tracks of a master playlist; they are parts
+    /// of the same video.
     pub variants: Vec<String>,
 }
 
@@ -88,7 +91,14 @@ pub async fn probe_hls(proxy: &Proxy, context: &StreamContext, url: &Url) -> Res
     let info = hls::inspect_playlist(&text, &final_url);
     let mut probe = HlsProbe {
         height: info.max_height,
-        variants: info.variants.iter().map(|variant| variant.url.to_string()).collect(),
+        separate_audio: info.has_separate_audio(),
+        variants: info
+            .variants
+            .iter()
+            .map(|variant| &variant.url)
+            .chain(&info.renditions)
+            .map(Url::to_string)
+            .collect(),
         ..Default::default()
     };
 
@@ -113,6 +123,10 @@ struct Library {
     items: Vec<DetectedMedia>,
     /// URLs known to be duplicates (variants of a listed stream) or dead.
     ignored: HashSet<String>,
+    /// URL prefixes of streams for which a better version is already listed.
+    superseded: Vec<String>,
+    /// Site lookups already started for this page.
+    claimed: HashSet<String>,
 }
 
 /// The list of videos offered for casting.
@@ -141,13 +155,29 @@ impl MediaLibrary {
         let had_items = !library.items.is_empty();
         library.items.clear();
         library.ignored.clear();
+        library.superseded.clear();
+        library.claimed.clear();
         had_items
+    }
+
+    /// The page the list belongs to.
+    pub fn page(&self) -> String {
+        self.library.lock().unwrap().page.clone()
+    }
+
+    /// Marks a one-off task for the current page as taken. Returns `false`
+    /// when it already was, so the task runs once per page.
+    pub fn claim(&self, task: &str) -> bool {
+        self.library.lock().unwrap().claimed.insert(task.to_owned())
     }
 
     /// Adds a video unless it is already known. Returns `true` when the list changed.
     pub fn add(&self, media: DetectedMedia) -> bool {
         let mut library = self.library.lock().unwrap();
-        if library.ignored.contains(&media.url) || library.items.iter().any(|item| item.url == media.url) {
+        if library.ignored.contains(&media.url)
+            || library.superseded.iter().any(|prefix| media.url.starts_with(prefix))
+            || library.items.iter().any(|item| item.url == media.url)
+        {
             return false;
         }
         if media.key.is_some() {
@@ -156,6 +186,20 @@ impl MediaLibrary {
         library.items.insert(0, media);
         library.items.truncate(MAX_ITEMS);
         true
+    }
+
+    /// Lists a video that replaces every other version of it: streams whose
+    /// URL starts with `supersedes` are dropped and no longer accepted.
+    pub fn add_preferred(&self, media: DetectedMedia, supersedes: Option<String>) {
+        let mut library = self.library.lock().unwrap();
+        library.items.retain(|item| {
+            item.url != media.url
+                && (media.key.is_none() || item.key != media.key)
+                && !supersedes.as_ref().is_some_and(|prefix| item.url.starts_with(prefix))
+        });
+        library.superseded.extend(supersedes);
+        library.items.insert(0, media);
+        library.items.truncate(MAX_ITEMS);
     }
 
     pub fn get(&self, id: &str) -> Option<DetectedMedia> {
@@ -263,6 +307,30 @@ mod tests {
         assert_eq!((items[0].height, items[0].live), (Some(1080), Some(true)));
         // A variant seen later is not listed either.
         assert!(!library.add(media("https://a.com/1080.m3u8")));
+    }
+
+    #[test]
+    fn a_preferred_version_replaces_the_other_versions_of_a_video() {
+        let library = MediaLibrary::default();
+        library.add(media("https://video.example/clip/42/pl/master.m3u8"));
+        library.add(media("https://video.example/clip/7/pl/master.m3u8"));
+
+        let prefix = "https://video.example/clip/42/".to_owned();
+        library.add_preferred(media("https://video.example/clip/42/vid/1080.mp4"), Some(prefix));
+        assert!(!library.add(media("https://video.example/clip/42/pl/audio.m3u8")));
+
+        let urls: Vec<String> = library.list().into_iter().map(|item| item.url).collect();
+        assert_eq!(urls, ["https://video.example/clip/42/vid/1080.mp4", "https://video.example/clip/7/pl/master.m3u8"]);
+    }
+
+    #[test]
+    fn page_tasks_are_claimed_once_per_page() {
+        let library = MediaLibrary::default();
+        library.set_page("https://a.com/one");
+        assert!(library.claim("lookup"));
+        assert!(!library.claim("lookup"));
+        library.set_page("https://a.com/two");
+        assert!(library.claim("lookup"));
     }
 
     #[test]

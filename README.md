@@ -64,5 +64,6 @@ The computer therefore has to stay awake, with RustCast open, while you watch.
 - DRM-protected video (Netflix, Disney+, etc.) cannot be cast.
 - On DLNA TVs, HLS streams play as a continuous stream: no seeking, and streams
   with AES-encrypted segments or separate audio tracks are not supported yet.
+  Posts on X are the exception: they are sent as the plain MP4 file X also offers.
 - DASH streams are only supported on Chromecast.
 - AirPlay and Roku are not supported.

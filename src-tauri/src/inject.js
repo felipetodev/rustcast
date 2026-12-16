@@ -224,6 +224,9 @@
     let resolving = null;
     if (/(^|\.)twitch\.tv$/.test(host)) resolving = resolveTwitch(parts);
     else if (/(^|\.)kick\.com$/.test(host)) resolving = resolveKick(parts);
+    // Posts on X are looked up by the app itself (the page is not allowed to
+    // call the endpoint that lists their video files): tell it one is open.
+    else if (/(^|\.)(x|twitter)\.com$/.test(host) && parts.includes('status')) send({ type: 'page' });
     if (resolving) resolving.catch(() => {});
   }
 

@@ -16,7 +16,8 @@ use crate::{
     favorites::{Favorite, Favorites},
     media::{self, DetectedMedia, MediaKind, MediaLibrary},
     playback::{Command, MediaSpec, PlaybackStatus, Session},
-    proxy::{local_ip_towards, Proxy, StreamContext},
+    proxy::{debug_enabled, local_ip_towards, Proxy, StreamContext},
+    sites,
 };
 
 /// Label of the webview showing the app's own interface.
@@ -290,6 +291,10 @@ async fn prepare(state: &AppState, device: &Device, item: &DetectedMedia) -> Res
                 DeviceKind::Dlna if probe.encrypted => {
                     Err("Este stream está cifrado y este TV no puede reproducirlo.".into())
                 }
+                // Only the picture would reach the TV.
+                DeviceKind::Dlna if probe.separate_audio => {
+                    Err("Este video trae el sonido por separado y este TV no puede reproducirlo.".into())
+                }
                 DeviceKind::Dlna if probe.fmp4 => {
                     Ok(spec(state.proxy.linear_url(local_ip, &stream, "stream.mp4"), "video/mp4", true, false))
                 }
@@ -362,6 +367,7 @@ pub async fn browser_report(app: AppHandle, webview: Webview, report: BrowserRep
     if state.media.set_page(page_url.as_str()) {
         emit_media(&app);
     }
+    look_up_post_videos(&app, &page_url);
 
     match report {
         BrowserReport::Page => update_page(&app, |page| {
@@ -400,6 +406,51 @@ pub async fn browser_report(app: AppHandle, webview: Webview, report: BrowserRep
         }
     }
     Ok(())
+}
+
+/// On a post on X, lists its videos as plain MP4 files: unlike the stream the
+/// page plays, any TV can play those. They take the place of that stream.
+fn look_up_post_videos(app: &AppHandle, page_url: &Url) {
+    let Some(post) = sites::x_post_id(page_url) else { return };
+    let state = app.state::<AppState>();
+    if !state.media.claim("x-post") {
+        return;
+    }
+    let page = state.media.page();
+    let (app, page_url) = (app.clone(), page_url.clone());
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let videos = match sites::x_post_videos(&post).await {
+            Ok(videos) => videos,
+            Err(err) => {
+                if debug_enabled() {
+                    eprintln!("[sites] cannot look up post {post} on X: {err}");
+                }
+                return;
+            }
+        };
+        // The answer may arrive after the browser moved on.
+        if videos.is_empty() || state.media.page() != page {
+            return;
+        }
+        let title = state.page.lock().unwrap().title.clone();
+        for (index, video) in videos.into_iter().enumerate() {
+            let context = StreamContext {
+                user_agent: Some(browser::USER_AGENT.into()),
+                referer: Some(page_url.to_string()),
+                cookies: None,
+            };
+            let key = Some(format!("x:{post}:{index}"));
+            let item = DetectedMedia {
+                site: site_name(&page_url),
+                height: video.height,
+                live: Some(false),
+                ..detected(&video.url, MediaKind::File, title.clone(), key, context)
+            };
+            state.media.add_preferred(item, video.supersedes);
+        }
+        emit_media(&app);
+    });
 }
 
 fn detected(url: &Url, kind: MediaKind, title: String, key: Option<String>, context: StreamContext) -> DetectedMedia {
