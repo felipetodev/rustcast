@@ -569,8 +569,11 @@ mod tests {
                     _ => None,
                 };
                 if let Some(reply) = reply {
-                    tls.write_all(&reply).await.unwrap();
-                    tls.flush().await.unwrap();
+                    // The sender may hang up without waiting for an answer to its
+                    // last request; what it sent before that is still to be read.
+                    if tls.write_all(&reply).await.is_ok() {
+                        let _ = tls.flush().await;
+                    }
                 }
             }
         });
