@@ -112,7 +112,8 @@ impl StatusReporter {
 pub struct Session {
     pub device_id: String,
     commands: mpsc::UnboundedSender<Command>,
-    task: JoinHandle<()>,
+    /// `None` once the session has been told to stop and left to finish by itself.
+    task: Option<JoinHandle<()>>,
 }
 
 impl Session {
@@ -124,7 +125,15 @@ impl Session {
             DeviceKind::Chromecast => tokio::spawn(cast::run(device, receiver, reporter)),
             DeviceKind::Dlna => tokio::spawn(dlna::run(device, receiver, reporter)),
         };
-        Self { device_id, commands, task }
+        Self { device_id, commands, task: Some(task) }
+    }
+
+    /// Stops playback on the TV and ends the session.
+    pub fn stop(mut self) {
+        let _ = self.commands.send(Command::Stop);
+        // Let the session deliver the command and close the connection itself
+        // rather than being cut off when this handle is dropped.
+        self.task.take();
     }
 
     /// Returns `false` when the connection to the TV is already gone.
@@ -133,13 +142,15 @@ impl Session {
     }
 
     pub fn is_alive(&self) -> bool {
-        !self.task.is_finished()
+        self.task.as_ref().is_some_and(|task| !task.is_finished())
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -207,7 +218,7 @@ mod tests {
         );
         session.send(Command::Load(media));
         tokio::time::sleep(Duration::from_secs(seconds)).await;
-        session.send(Command::Stop);
+        session.stop();
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }

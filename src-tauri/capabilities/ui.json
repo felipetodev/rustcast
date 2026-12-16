@@ -1,7 +1,22 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "ui",
-  "description": "Permissions for the app's own interface.",
+  "description": "The app's own interface may use every command except the one reserved for web pages.",
   "webviews": ["ui"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "allow-get-state",
+    "allow-rescan-devices",
+    "allow-navigate",
+    "allow-browser-back",
+    "allow-browser-forward",
+    "allow-browser-reload",
+    "allow-go-home",
+    "allow-set-browser-bounds",
+    "allow-add-favorite",
+    "allow-remove-favorite",
+    "allow-clear-media",
+    "allow-cast",
+    "allow-playback-control"
+  ]
 }

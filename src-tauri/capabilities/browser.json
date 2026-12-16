@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "browser",
+  "description": "Web pages opened in the embedded browser are untrusted: they may only report the video streams they load.",
+  "webviews": ["browser"],
+  "local": false,
+  "remote": {
+    "urls": ["http://*", "https://*"]
+  },
+  "permissions": ["allow-browser-report"]
+}

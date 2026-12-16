@@ -1,0 +1,290 @@
+//! Videos found on the page being browsed.
+
+use std::{collections::HashSet, sync::Mutex};
+
+use serde::Serialize;
+use url::Url;
+
+use crate::{
+    hls,
+    proxy::{Proxy, StreamContext},
+};
+
+const MAX_ITEMS: usize = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    /// HLS playlist (`.m3u8`): what most live streams use.
+    Hls,
+    /// MPEG-DASH manifest (`.mpd`).
+    Dash,
+    /// A plain video file.
+    File,
+}
+
+impl MediaKind {
+    /// Recognises a video by its response type or, failing that, its extension.
+    pub fn of(url: &Url, content_type: Option<&str>) -> Option<Self> {
+        let content_type = content_type.unwrap_or_default().to_ascii_lowercase();
+        if content_type.contains("mpegurl") {
+            return Some(Self::Hls);
+        }
+        if content_type.contains("dash+xml") {
+            return Some(Self::Dash);
+        }
+        let path = url.path().to_ascii_lowercase();
+        let extension = path.rsplit_once('.').map(|(_, extension)| extension).unwrap_or_default();
+        match extension {
+            "m3u8" => Some(Self::Hls),
+            "mpd" => Some(Self::Dash),
+            "mp4" | "m4v" | "webm" | "mov" | "mkv" => Some(Self::File),
+            _ if ["video/mp4", "video/webm", "video/quicktime", "video/x-matroska"]
+                .iter()
+                .any(|known| content_type.starts_with(known)) =>
+            {
+                Some(Self::File)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DetectedMedia {
+    pub id: String,
+    pub url: String,
+    pub kind: MediaKind,
+    /// Title of the page it was found on.
+    pub title: String,
+    /// Site it was found on.
+    pub site: String,
+    /// What is known about the stream ("1080p", live or not) once it has been inspected.
+    pub height: Option<u32>,
+    pub live: Option<bool>,
+    /// Identifies "the stream of this page" for sites where the URL is renewed
+    /// periodically, so a fresh one replaces the old one instead of piling up.
+    #[serde(skip)]
+    pub key: Option<String>,
+    #[serde(skip)]
+    pub context: StreamContext,
+}
+
+/// What inspecting an HLS stream revealed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HlsProbe {
+    pub live: bool,
+    pub fmp4: bool,
+    pub encrypted: bool,
+    pub height: Option<u32>,
+    /// Quality variants of a master playlist; they are the same video.
+    pub variants: Vec<String>,
+}
+
+/// Downloads a playlist (and, for a master playlist, its best variant) to learn
+/// what kind of stream it is. Fails when the stream cannot be fetched at all.
+pub async fn probe_hls(proxy: &Proxy, context: &StreamContext, url: &Url) -> Result<HlsProbe, String> {
+    let (text, final_url) = proxy.fetch_playlist(context, url).await?;
+    let info = hls::inspect_playlist(&text, &final_url);
+    let mut probe = HlsProbe {
+        height: info.max_height,
+        variants: info.variants.iter().map(|variant| variant.url.to_string()).collect(),
+        ..Default::default()
+    };
+
+    let (media_text, media_url) = match info.best_variant() {
+        Some(variant) => proxy.fetch_playlist(context, &variant.url).await?,
+        None if info.is_master => return Err("master playlist without variants".into()),
+        None => (text, final_url),
+    };
+    let media_info = hls::inspect_playlist(&media_text, &media_url);
+    let playlist = hls::parse_media_playlist(&media_text, &media_url);
+    probe.live = media_info.live;
+    probe.fmp4 = media_info.fmp4 || playlist.init.is_some();
+    probe.encrypted = playlist.encrypted;
+    Ok(probe)
+}
+
+#[derive(Default)]
+struct Library {
+    /// Page the items were found on; a different page starts a new list.
+    page: String,
+    /// Newest first.
+    items: Vec<DetectedMedia>,
+    /// URLs known to be duplicates (variants of a listed stream) or dead.
+    ignored: HashSet<String>,
+}
+
+/// The list of videos offered for casting.
+#[derive(Default)]
+pub struct MediaLibrary {
+    library: Mutex<Library>,
+}
+
+impl MediaLibrary {
+    /// Declares which page is being browsed. Moving to another page empties the
+    /// list; returns `true` when that happened.
+    pub fn set_page(&self, page: &str) -> bool {
+        let page = page.split('#').next().unwrap_or(page);
+        let mut library = self.library.lock().unwrap();
+        if library.page == page {
+            return false;
+        }
+        let had_items = !library.items.is_empty();
+        *library = Library { page: page.to_owned(), ..Default::default() };
+        had_items
+    }
+
+    /// Empties the list. Returns `true` when there was something in it.
+    pub fn clear(&self) -> bool {
+        let mut library = self.library.lock().unwrap();
+        let had_items = !library.items.is_empty();
+        library.items.clear();
+        library.ignored.clear();
+        had_items
+    }
+
+    /// Adds a video unless it is already known. Returns `true` when the list changed.
+    pub fn add(&self, media: DetectedMedia) -> bool {
+        let mut library = self.library.lock().unwrap();
+        if library.ignored.contains(&media.url) || library.items.iter().any(|item| item.url == media.url) {
+            return false;
+        }
+        if media.key.is_some() {
+            library.items.retain(|item| item.key != media.key);
+        }
+        library.items.insert(0, media);
+        library.items.truncate(MAX_ITEMS);
+        true
+    }
+
+    pub fn get(&self, id: &str) -> Option<DetectedMedia> {
+        self.library.lock().unwrap().items.iter().find(|item| item.id == id).cloned()
+    }
+
+    pub fn list(&self) -> Vec<DetectedMedia> {
+        self.library.lock().unwrap().items.clone()
+    }
+
+    /// Records what inspecting a stream revealed. Its quality variants stop
+    /// being listed separately.
+    pub fn describe(&self, id: &str, probe: &HlsProbe) {
+        let mut library = self.library.lock().unwrap();
+        let library = &mut *library;
+        library.ignored.extend(probe.variants.iter().cloned());
+        library.items.retain(|item| item.id == id || !library.ignored.contains(&item.url));
+        if let Some(item) = library.items.iter_mut().find(|item| item.id == id) {
+            item.height = probe.height;
+            item.live = Some(probe.live);
+        }
+    }
+
+    /// Drops a stream that turned out not to be playable.
+    pub fn discard(&self, id: &str) {
+        let mut library = self.library.lock().unwrap();
+        if let Some(index) = library.items.iter().position(|item| item.id == id) {
+            let item = library.items.remove(index);
+            library.ignored.insert(item.url);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn media(url: &str) -> DetectedMedia {
+        DetectedMedia {
+            id: format!("id:{url}"),
+            url: url.to_owned(),
+            kind: MediaKind::Hls,
+            title: "Page".into(),
+            site: "example.com".into(),
+            height: None,
+            live: None,
+            key: None,
+            context: StreamContext::default(),
+        }
+    }
+
+    #[test]
+    fn recognises_videos_by_type_or_extension() {
+        let kind = |url: &str, content_type: Option<&str>| MediaKind::of(&Url::parse(url).unwrap(), content_type);
+
+        assert_eq!(kind("https://a.com/live/index.m3u8?token=1", None), Some(MediaKind::Hls));
+        assert_eq!(kind("https://a.com/play?id=1", Some("application/vnd.apple.mpegURL")), Some(MediaKind::Hls));
+        assert_eq!(kind("https://a.com/manifest.mpd", None), Some(MediaKind::Dash));
+        assert_eq!(kind("https://a.com/movie.MP4", None), Some(MediaKind::File));
+        assert_eq!(kind("https://a.com/download", Some("video/mp4")), Some(MediaKind::File));
+        // Stream segments and everything else are not videos to offer.
+        assert_eq!(kind("https://a.com/seg1.ts", Some("video/mp2t")), None);
+        assert_eq!(kind("https://a.com/app.js", Some("text/javascript")), None);
+    }
+
+    #[test]
+    fn lists_each_video_once_newest_first() {
+        let library = MediaLibrary::default();
+        assert!(library.add(media("https://a.com/1.m3u8")));
+        assert!(library.add(media("https://a.com/2.m3u8")));
+        assert!(!library.add(media("https://a.com/1.m3u8")));
+
+        let urls: Vec<String> = library.list().into_iter().map(|item| item.url).collect();
+        assert_eq!(urls, ["https://a.com/2.m3u8", "https://a.com/1.m3u8"]);
+    }
+
+    #[test]
+    fn folds_quality_variants_into_their_master_playlist() {
+        let library = MediaLibrary::default();
+        library.add(media("https://a.com/720.m3u8"));
+        library.add(media("https://a.com/master.m3u8"));
+        let probe = HlsProbe {
+            live: true,
+            height: Some(1080),
+            variants: vec!["https://a.com/720.m3u8".into(), "https://a.com/1080.m3u8".into()],
+            ..Default::default()
+        };
+
+        library.describe("id:https://a.com/master.m3u8", &probe);
+
+        let items = library.list();
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].height, items[0].live), (Some(1080), Some(true)));
+        // A variant seen later is not listed either.
+        assert!(!library.add(media("https://a.com/1080.m3u8")));
+    }
+
+    #[test]
+    fn renewed_urls_replace_the_stream_they_renew() {
+        let library = MediaLibrary::default();
+        let keyed = |url: &str| DetectedMedia { key: Some("twitch:somebody".into()), ..media(url) };
+        library.add(keyed("https://a.com/live.m3u8?token=old"));
+        library.add(media("https://a.com/other.m3u8"));
+        library.add(keyed("https://a.com/live.m3u8?token=new"));
+
+        let urls: Vec<String> = library.list().into_iter().map(|item| item.url).collect();
+        assert_eq!(urls, ["https://a.com/live.m3u8?token=new", "https://a.com/other.m3u8"]);
+    }
+
+    #[test]
+    fn a_new_page_starts_a_new_list() {
+        let library = MediaLibrary::default();
+        library.set_page("https://a.com/watch/1");
+        library.add(media("https://a.com/1.m3u8"));
+
+        // Same page (only the fragment changed): the list stays.
+        assert!(!library.set_page("https://a.com/watch/1#comments"));
+        assert_eq!(library.list().len(), 1);
+
+        assert!(library.set_page("https://a.com/watch/2"));
+        assert!(library.list().is_empty());
+    }
+
+    #[test]
+    fn discarded_streams_do_not_come_back() {
+        let library = MediaLibrary::default();
+        library.add(media("https://a.com/dead.m3u8"));
+        library.discard("id:https://a.com/dead.m3u8");
+        assert!(library.list().is_empty());
+        assert!(!library.add(media("https://a.com/dead.m3u8")));
+    }
+}
