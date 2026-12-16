@@ -105,6 +105,9 @@ pub async fn run(device: Device, mut commands: mpsc::UnboundedReceiver<Command>,
                 match renderer.transport("GetTransportInfo", &[]).await {
                     Ok(info) => {
                         failed_polls = 0;
+                        if crate::proxy::debug_enabled() {
+                            eprintln!("[dlna] transport state: {:?}", xml_value(&info, "CurrentTransportState"));
+                        }
                         let position = renderer.transport("GetPositionInfo", &[]).await.unwrap_or_default();
                         let volume = renderer.rendering("GetVolume", &[("Channel", "Master")]).await.ok();
                         status.update(|status| {
@@ -186,8 +189,10 @@ fn didl_metadata(media: &MediaSpec) -> String {
     let protocol_info = if media.content_type.to_ascii_lowercase().contains("mpegurl") {
         "http-get:*:application/vnd.apple.mpegurl:*".to_owned()
     } else {
+        // OP=01 advertises byte-range seeking, which a live stream cannot offer.
+        let seek = if media.live { "00" } else { "01" };
         format!(
-            "http-get:*:{}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000",
+            "http-get:*:{}:DLNA.ORG_OP={seek};DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000",
             media.content_type
         )
     };

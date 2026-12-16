@@ -142,3 +142,72 @@ impl Drop for Session {
         self.task.abort();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use url::Url;
+
+    use super::*;
+    use crate::{
+        devices::DeviceRegistry,
+        discovery::Discovery,
+        proxy::{local_ip_towards, Proxy, StreamContext},
+    };
+
+    /// Plays a stream on a real TV for a few seconds, then stops it:
+    ///
+    /// `cargo test play_on_tv -- --ignored --nocapture`
+    ///
+    /// `RUSTCAST_TEST_URL` overrides the stream (HLS or a video file) and
+    /// `RUSTCAST_TEST_DEVICE` picks a TV by (part of) its name.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn play_on_tv() {
+        let url = std::env::var("RUSTCAST_TEST_URL")
+            .unwrap_or_else(|_| "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8".into());
+        let url = Url::parse(&url).unwrap();
+        let wanted = std::env::var("RUSTCAST_TEST_DEVICE").unwrap_or_default().to_lowercase();
+        let seconds: u64 = std::env::var("RUSTCAST_TEST_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+
+        let registry = Arc::new(DeviceRegistry::default());
+        let _discovery = Discovery::start(registry.clone(), Arc::new(|| {}));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let device = registry
+            .list()
+            .into_iter()
+            .find(|device| device.name.to_lowercase().contains(&wanted))
+            .expect("no matching TV found on the network");
+        println!("TV: {} ({:?}) at {}", device.name, device.kind, device.ip);
+
+        let proxy = Proxy::start().await.unwrap();
+        let is_hls = url.path().ends_with(".m3u8");
+        let stream = proxy.register(StreamContext::default(), url);
+        let local_ip = local_ip_towards(device.ip).unwrap();
+        let (url, content_type, live) = match (is_hls, device.kind) {
+            (true, DeviceKind::Dlna) => (proxy.linear_url(local_ip, &stream, "stream.ts"), "video/mpeg", true),
+            (true, DeviceKind::Chromecast) => {
+                (proxy.relay_url(local_ip, &stream, "stream.m3u8"), "application/x-mpegURL", false)
+            }
+            (false, _) => (proxy.relay_url(local_ip, &stream, "video.mp4"), "video/mp4", false),
+        };
+        let media =
+            MediaSpec { url, content_type: content_type.into(), title: "RustCast test".into(), live, hls_fmp4: false };
+        println!("TV fetches: {}", media.url);
+
+        let session = Session::start(
+            device,
+            Arc::new(|status| {
+                println!(
+                    "  {:?} position={:.0}s duration={:?} volume={:?} error={:?}",
+                    status.state, status.position, status.duration, status.volume, status.error
+                )
+            }),
+        );
+        session.send(Command::Load(media));
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        session.send(Command::Stop);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}

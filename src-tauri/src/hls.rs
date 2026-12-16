@@ -45,13 +45,34 @@ pub struct PlaylistInfo {
     /// A master playlist lists quality variants instead of media segments.
     pub is_master: bool,
     /// Variant playlists referenced by a master playlist.
-    pub variants: Vec<Url>,
+    pub variants: Vec<Variant>,
     /// Tallest video resolution announced by a master playlist.
     pub max_height: Option<u32>,
     /// A media playlist without an end marker is a live stream.
     pub live: bool,
     /// Segments are fragmented MP4 rather than MPEG-TS.
     pub fmp4: bool,
+}
+
+/// One quality level of a master playlist.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Variant {
+    pub url: Url,
+    pub bandwidth: u64,
+    pub height: Option<u32>,
+}
+
+impl PlaylistInfo {
+    /// The best variant a TV can be expected to decode: the highest bitrate up
+    /// to 1080p, or the smallest one above that when nothing else exists.
+    pub fn best_variant(&self) -> Option<&Variant> {
+        let fits = |variant: &&Variant| variant.height.is_none_or(|height| height <= 1080);
+        self.variants
+            .iter()
+            .filter(fits)
+            .max_by_key(|variant| variant.bandwidth)
+            .or_else(|| self.variants.iter().min_by_key(|variant| variant.bandwidth))
+    }
 }
 
 pub fn looks_like_playlist(text: &str) -> bool {
@@ -61,23 +82,21 @@ pub fn looks_like_playlist(text: &str) -> bool {
 pub fn inspect_playlist(body: &str, base: &Url) -> PlaylistInfo {
     let mut info = PlaylistInfo::default();
     let mut ended = false;
-    let mut expect_variant = false;
+    let mut pending_variant: Option<(u64, Option<u32>)> = None;
 
     for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if let Some(attributes) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             info.is_master = true;
-            expect_variant = true;
-            if let Some(height) = resolution_height(attributes) {
-                info.max_height = info.max_height.max(Some(height));
-            }
+            let height = resolution_height(attributes);
+            info.max_height = info.max_height.max(height);
+            pending_variant = Some((bandwidth(attributes), height));
         } else if line.starts_with("#EXT-X-MAP:") {
             info.fmp4 = true;
         } else if line.starts_with("#EXT-X-ENDLIST") {
             ended = true;
         } else if !line.starts_with('#') {
-            if expect_variant {
-                info.variants.extend(base.join(line).ok());
-                expect_variant = false;
+            if let Some((bandwidth, height)) = pending_variant.take() {
+                info.variants.extend(base.join(line).ok().map(|url| Variant { url, bandwidth, height }));
             } else {
                 let path = line.split(['?', '#']).next().unwrap_or(line).to_ascii_lowercase();
                 if path.ends_with(".m4s") || path.ends_with(".mp4") || path.ends_with(".cmfv") {
@@ -89,6 +108,52 @@ pub fn inspect_playlist(body: &str, base: &Url) -> PlaylistInfo {
 
     info.live = !info.is_master && !ended;
     info
+}
+
+fn bandwidth(attributes: &str) -> u64 {
+    // `AVERAGE-BANDWIDTH` also ends in `BANDWIDTH=`, so require a boundary before it.
+    attributes
+        .split(',')
+        .find_map(|attribute| attribute.trim().strip_prefix("BANDWIDTH="))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// A media playlist: the actual list of segments to download.
+#[derive(Debug, Default, PartialEq)]
+pub struct MediaPlaylist {
+    /// Sequence number of the first segment listed.
+    pub media_sequence: u64,
+    /// Longest segment duration, in seconds; also how often live playlists refresh.
+    pub target_duration: f64,
+    pub segments: Vec<Url>,
+    /// Initialization section of fragmented-MP4 streams.
+    pub init: Option<Url>,
+    /// No more segments will be added.
+    pub ended: bool,
+    /// Segments are encrypted and cannot simply be concatenated.
+    pub encrypted: bool,
+}
+
+pub fn parse_media_playlist(body: &str, base: &Url) -> MediaPlaylist {
+    let mut playlist = MediaPlaylist { target_duration: 4.0, ..Default::default() };
+    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            playlist.media_sequence = value.trim().parse().unwrap_or(0);
+        } else if let Some(value) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
+            playlist.target_duration = value.trim().parse().unwrap_or(4.0);
+        } else if let Some(attributes) = line.strip_prefix("#EXT-X-MAP:") {
+            let uri = attributes.split("URI=\"").nth(1).and_then(|rest| rest.split('"').next());
+            playlist.init = uri.and_then(|uri| base.join(uri).ok());
+        } else if let Some(attributes) = line.strip_prefix("#EXT-X-KEY:") {
+            playlist.encrypted = !attributes.contains("METHOD=NONE");
+        } else if line.starts_with("#EXT-X-ENDLIST") {
+            playlist.ended = true;
+        } else if !line.starts_with('#') {
+            playlist.segments.extend(base.join(line).ok());
+        }
+    }
+    playlist
 }
 
 fn resolution_height(attributes: &str) -> Option<u32> {
@@ -152,9 +217,53 @@ mod tests {
         assert!(!info.live);
         assert_eq!(info.max_height, Some(1080));
         assert_eq!(
-            info.variants.iter().map(Url::as_str).collect::<Vec<_>>(),
-            ["https://cdn.example.com/1080/index.m3u8", "https://cdn.example.com/720/index.m3u8"]
+            info.variants,
+            [
+                Variant { url: base.join("1080/index.m3u8").unwrap(), bandwidth: 6_000_000, height: Some(1080) },
+                Variant { url: base.join("720/index.m3u8").unwrap(), bandwidth: 3_000_000, height: Some(720) },
+            ]
         );
+    }
+
+    #[test]
+    fn picks_the_best_variant_a_tv_can_play() {
+        let base = Url::parse("https://cdn.example.com/master.m3u8").unwrap();
+        let master = |lines: &str| inspect_playlist(&format!("#EXTM3U\n{lines}"), &base);
+
+        // Highest bitrate wins, but 4K is skipped when 1080p exists.
+        let info = master(
+            "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1,BANDWIDTH=20000000,RESOLUTION=3840x2160\n4k.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n1080.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS=\"mp4a.40.2\"\naudio.m3u8\n",
+        );
+        assert_eq!(info.best_variant().unwrap().url.path(), "/1080.m3u8");
+
+        // Only 4K on offer: better than nothing.
+        let info = master("#EXT-X-STREAM-INF:BANDWIDTH=20000000,RESOLUTION=3840x2160\n4k.m3u8\n");
+        assert_eq!(info.best_variant().unwrap().url.path(), "/4k.m3u8");
+
+        assert!(master("").best_variant().is_none());
+    }
+
+    #[test]
+    fn parses_media_playlists() {
+        let base = Url::parse("https://cdn.example.com/live/index.m3u8").unwrap();
+        let playlist = parse_media_playlist(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:120\n\
+             #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg120.m4s\n#EXTINF:6.0,\nseg121.m4s\n",
+            &base,
+        );
+        assert_eq!(playlist.media_sequence, 120);
+        assert_eq!(playlist.target_duration, 6.0);
+        assert_eq!(playlist.init, Some(base.join("init.mp4").unwrap()));
+        assert_eq!(playlist.segments, [base.join("seg120.m4s").unwrap(), base.join("seg121.m4s").unwrap()]);
+        assert!(!playlist.ended && !playlist.encrypted);
+
+        let vod = parse_media_playlist(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST\n",
+            &base,
+        );
+        assert!(vod.ended && vod.encrypted);
     }
 
     #[test]

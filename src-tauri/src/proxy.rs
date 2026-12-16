@@ -6,14 +6,22 @@
 //! this relay, which fetches each playlist and segment on its behalf with the
 //! right headers and rewrites playlists so follow-up requests come back here.
 //!
-//! URLs look like `http://<lan-ip>:<port>/<token>/<context>/<base64 target>/<name>`.
+//! Each stream handed to a TV is registered first and gets a short id. The TV is
+//! then given one of two URLs (kept short on purpose: TVs choke on long ones):
+//!
+//! - `/<token>/relay/<stream>/<name>`: the stream as it is (a video file, or an
+//!   HLS playlist whose entries are rewritten to `/<token>/fetch/<stream>/...`).
+//! - `/<token>/linear/<stream>/<name>`: an HLS stream flattened into one endless
+//!   download by sending its segments back to back, for the many TVs (most DLNA
+//!   renderers) that cannot play HLS at all.
+//!
 //! The random token keeps other machines on the network from using the relay.
 
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -26,13 +34,39 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::StreamExt;
+use tokio::sync::mpsc;
 use url::Url;
 
 use crate::hls;
 
-const MAX_CONTEXTS: usize = 8;
+const MAX_STREAMS: usize = 8;
 const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 const HLS_CONTENT_TYPE: &str = "application/vnd.apple.mpegurl";
+
+/// A linear stream starts this many segments before the newest one, so the TV
+/// has something to buffer right away.
+const LIVE_EDGE_SEGMENTS: usize = 3;
+/// A live stream that publishes nothing new for this long is considered over.
+const LIVE_STALL_LIMIT: Duration = Duration::from_secs(60);
+const MAX_PLAYLIST_FAILURES: u32 = 5;
+
+/// DLNA renderers ask how a resource may be consumed; these are the answers for
+/// "seekable file" and "stream to play as it arrives".
+const DLNA_FILE_FEATURES: &str = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+const DLNA_STREAM_FEATURES: &str = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+
+/// Set `RUSTCAST_DEBUG=1` to log what TVs ask the relay for.
+pub fn debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUSTCAST_DEBUG").is_some())
+}
+
+fn log_request(kind: &str, method: &Method, headers: &HeaderMap) {
+    if debug_enabled() {
+        let range = headers.get(header::RANGE).and_then(|range| range.to_str().ok()).unwrap_or("-");
+        eprintln!("[proxy] {kind} {method} range={range}");
+    }
+}
 
 /// How the origin expects to be asked for a stream.
 #[derive(Clone, Debug, Default)]
@@ -44,9 +78,24 @@ pub struct StreamContext {
     pub cookies: Option<(String, String)>,
 }
 
+/// A stream a TV has been pointed at.
+struct Stream {
+    context: StreamContext,
+    target: Url,
+    /// For linear playback: the variant picked from the master playlist, so the
+    /// TV's repeated probing requests do not re-download it every time.
+    linear_source: Mutex<Option<LinearSource>>,
+}
+
+#[derive(Clone)]
+struct LinearSource {
+    playlist_url: Url,
+    content_type: &'static str,
+}
+
 #[derive(Default)]
-struct Contexts {
-    by_id: HashMap<String, Arc<StreamContext>>,
+struct Streams {
+    by_id: HashMap<String, Arc<Stream>>,
     order: VecDeque<String>,
 }
 
@@ -54,7 +103,7 @@ pub struct Proxy {
     port: u16,
     token: String,
     http: reqwest::Client,
-    contexts: Mutex<Contexts>,
+    streams: Mutex<Streams>,
 }
 
 impl Proxy {
@@ -70,10 +119,14 @@ impl Proxy {
             port: listener.local_addr()?.port(),
             token: uuid::Uuid::new_v4().simple().to_string(),
             http,
-            contexts: Mutex::default(),
+            streams: Mutex::default(),
         });
 
-        let app = Router::new().route("/{token}/{context}/{target}/{name}", any(relay)).with_state(proxy.clone());
+        let app = Router::new()
+            .route("/{token}/relay/{stream}/{name}", any(relay_entry))
+            .route("/{token}/fetch/{stream}/{target}/{name}", any(relay_fetch))
+            .route("/{token}/linear/{stream}/{name}", any(linear))
+            .with_state(proxy.clone());
         tokio::spawn(async move {
             if let Err(err) = axum::serve(listener, app).await {
                 eprintln!("[proxy] server stopped: {err}");
@@ -82,31 +135,55 @@ impl Proxy {
         Ok(proxy)
     }
 
-    /// Registers the headers to use for a stream and returns its context id.
-    /// Only the most recent contexts are kept.
-    pub fn register(&self, context: StreamContext) -> String {
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let mut contexts = self.contexts.lock().unwrap();
-        contexts.by_id.insert(id.clone(), Arc::new(context));
-        contexts.order.push_back(id.clone());
-        while contexts.order.len() > MAX_CONTEXTS {
-            if let Some(old) = contexts.order.pop_front() {
-                contexts.by_id.remove(&old);
+    /// Registers a stream and the headers its origin expects, returning its id.
+    /// Only the most recent streams are kept.
+    pub fn register(&self, context: StreamContext, target: Url) -> String {
+        let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+        let mut streams = self.streams.lock().unwrap();
+        streams.by_id.insert(id.clone(), Arc::new(Stream { context, target, linear_source: Mutex::new(None) }));
+        streams.order.push_back(id.clone());
+        while streams.order.len() > MAX_STREAMS {
+            if let Some(old) = streams.order.pop_front() {
+                streams.by_id.remove(&old);
             }
         }
         id
     }
 
-    /// URL a device on the network can use to fetch `target` through the relay.
+    /// URL a device on the network can use to fetch the stream through the relay.
     /// `local_ip` must be this machine's address as seen by that device.
-    pub fn url_for(&self, local_ip: IpAddr, context_id: &str, target: &Url, name: &str) -> String {
+    pub fn relay_url(&self, local_ip: IpAddr, stream_id: &str, name: &str) -> String {
+        self.entry_url(local_ip, "relay", stream_id, name)
+    }
+
+    /// Like [`Self::relay_url`], but the stream must be HLS and the result is a
+    /// single continuous download of its segments, for TVs without HLS support.
+    pub fn linear_url(&self, local_ip: IpAddr, stream_id: &str, name: &str) -> String {
+        self.entry_url(local_ip, "linear", stream_id, name)
+    }
+
+    fn entry_url(&self, local_ip: IpAddr, kind: &str, stream_id: &str, name: &str) -> String {
         let authority = std::net::SocketAddr::new(local_ip, self.port);
-        relay_url(&format!("http://{authority}/{}/{context_id}", self.token), target, Some(name))
+        format!("http://{authority}/{}/{kind}/{stream_id}/{name}", self.token)
+    }
+
+    /// Downloads a playlist, returning its text and its URL after redirects.
+    pub async fn fetch_playlist(&self, context: &StreamContext, url: &Url) -> Result<(String, Url), String> {
+        let response = self.request(context, url).send().await.map_err(|err| err.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status().as_u16()));
+        }
+        let final_url = response.url().clone();
+        let text = response.text().await.map_err(|err| err.to_string())?;
+        if !hls::looks_like_playlist(&text) {
+            return Err("not an HLS playlist".into());
+        }
+        Ok((text, final_url))
     }
 
     /// Builds a request to the origin the way the site's own player would.
-    pub fn request(&self, context: &StreamContext, method: Method, url: &Url) -> reqwest::RequestBuilder {
-        let mut request = self.http.request(method, url.clone()).header(header::ACCEPT, "*/*");
+    pub fn request(&self, context: &StreamContext, url: &Url) -> reqwest::RequestBuilder {
+        let mut request = self.http.get(url.clone()).header(header::ACCEPT, "*/*");
         if let Some(user_agent) = &context.user_agent {
             request = request.header(header::USER_AGENT, user_agent);
         }
@@ -127,8 +204,12 @@ impl Proxy {
         request
     }
 
-    fn context(&self, id: &str) -> Option<Arc<StreamContext>> {
-        self.contexts.lock().unwrap().by_id.get(id).cloned()
+    /// The stream a request refers to, if its token and id are valid.
+    fn stream(&self, token: &str, id: &str) -> Option<Arc<Stream>> {
+        if token != self.token {
+            return None;
+        }
+        self.streams.lock().unwrap().by_id.get(id).cloned()
     }
 }
 
@@ -140,10 +221,13 @@ pub fn local_ip_towards(device: IpAddr) -> std::io::Result<IpAddr> {
     Ok(socket.local_addr()?.ip())
 }
 
-fn relay_url(prefix: &str, target: &Url, name: Option<&str>) -> String {
-    let fallback = target.path_segments().and_then(|mut segments| segments.next_back()).unwrap_or_default();
-    let name: String = name
-        .unwrap_or(fallback)
+/// URL under `prefix` that makes the relay fetch `target`. The trailing name is
+/// only there so players that go by file extension see a familiar one.
+fn fetch_url(prefix: &str, target: &Url) -> String {
+    let name: String = target
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .unwrap_or_default()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
@@ -157,25 +241,58 @@ fn decode_target(encoded: &str) -> Option<Url> {
     matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
-async fn relay(
+/// Rejects anything but GET/HEAD; answers CORS preflights.
+fn preflight(method: &Method) -> Option<Response> {
+    if method == Method::OPTIONS {
+        Some(with_cors(empty(StatusCode::NO_CONTENT)))
+    } else if method != Method::GET && method != Method::HEAD {
+        Some(empty(StatusCode::METHOD_NOT_ALLOWED))
+    } else {
+        None
+    }
+}
+
+/// The stream itself.
+async fn relay_entry(
     State(proxy): State<Arc<Proxy>>,
-    Path((token, context_id, target, _name)): Path<(String, String, String, String)>,
+    Path((token, stream_id, _name)): Path<(String, String, String)>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    if method == Method::OPTIONS {
-        return with_cors(empty(StatusCode::NO_CONTENT));
+    log_request("relay", &method, &headers);
+    if let Some(response) = preflight(&method) {
+        return response;
     }
-    if method != Method::GET && method != Method::HEAD {
-        return empty(StatusCode::METHOD_NOT_ALLOWED);
-    }
-    if token != proxy.token {
-        return empty(StatusCode::NOT_FOUND);
-    }
-    let Some(context) = proxy.context(&context_id) else { return empty(StatusCode::NOT_FOUND) };
-    let Some(target) = decode_target(&target) else { return empty(StatusCode::BAD_REQUEST) };
+    let Some(stream) = proxy.stream(&token, &stream_id) else { return empty(StatusCode::NOT_FOUND) };
+    let target = stream.target.clone();
+    relay(&proxy, &stream_id, &stream, &target, &method, &headers).await
+}
 
-    let mut request = proxy.request(&context, method.clone(), &target);
+/// Something the stream's playlist refers to: a variant, a segment, a key...
+async fn relay_fetch(
+    State(proxy): State<Arc<Proxy>>,
+    Path((token, stream_id, target, _name)): Path<(String, String, String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = preflight(&method) {
+        return response;
+    }
+    let Some(stream) = proxy.stream(&token, &stream_id) else { return empty(StatusCode::NOT_FOUND) };
+    let Some(target) = decode_target(&target) else { return empty(StatusCode::BAD_REQUEST) };
+    relay(&proxy, &stream_id, &stream, &target, &method, &headers).await
+}
+
+async fn relay(
+    proxy: &Proxy,
+    stream_id: &str,
+    stream: &Stream,
+    target: &Url,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Response {
+    // HEAD is answered from a GET whose body is dropped: plenty of origins refuse HEAD.
+    let mut request = proxy.request(&stream.context, target);
     if let Some(range) = headers.get(header::RANGE) {
         request = request.header(header::RANGE, range);
     }
@@ -189,22 +306,28 @@ async fn relay(
 
     let status = upstream.status();
     let final_url = upstream.url().clone();
-    let mut response = Response::builder().status(status);
+    let mut response = Response::builder()
+        .status(status)
+        .header("transfermode.dlna.org", "Streaming")
+        .header("contentfeatures.dlna.org", DLNA_FILE_FEATURES);
     for name in [header::CONTENT_TYPE, header::CONTENT_LENGTH, header::CONTENT_RANGE, header::ACCEPT_RANGES] {
         if let Some(value) = upstream.headers().get(&name) {
             response = response.header(name, value);
         }
     }
-    if method == Method::HEAD || !status.is_success() {
-        let body = if method == Method::HEAD { Body::empty() } else { Body::from_stream(upstream.bytes_stream()) };
+    if method == Method::HEAD {
+        return with_cors(response.body(Body::empty()).unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY)));
+    }
+    if !status.is_success() {
+        let body = Body::from_stream(upstream.bytes_stream());
         return with_cors(response.body(body).unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY)));
     }
 
     let content_type =
         upstream.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
-    let mut stream = upstream.bytes_stream();
+    let mut body = upstream.bytes_stream();
     // Peek at the first bytes: sites often mislabel playlists and segments.
-    let first = match stream.next().await {
+    let first = match body.next().await {
         Some(Ok(chunk)) => chunk,
         Some(Err(err)) => {
             eprintln!("[proxy] {target}: {err}");
@@ -215,19 +338,19 @@ async fn relay(
 
     let is_playlist = content_type.contains("mpegurl") || hls::looks_like_playlist(&String::from_utf8_lossy(&first));
     if is_playlist {
-        let mut body = first.to_vec();
-        while let Some(chunk) = stream.next().await {
+        let mut text = first.to_vec();
+        while let Some(chunk) = body.next().await {
             let Ok(chunk) = chunk else { return with_cors(empty(StatusCode::BAD_GATEWAY)) };
-            body.extend_from_slice(&chunk);
-            if body.len() > MAX_PLAYLIST_BYTES {
+            text.extend_from_slice(&chunk);
+            if text.len() > MAX_PLAYLIST_BYTES {
                 return with_cors(empty(StatusCode::BAD_GATEWAY));
             }
         }
         // Send follow-up requests back to whatever address the TV used to reach us.
         let host = headers.get(header::HOST).and_then(|host| host.to_str().ok()).unwrap_or("localhost");
-        let prefix = format!("http://{host}/{}/{context_id}", proxy.token);
+        let prefix = format!("http://{host}/{}/fetch/{stream_id}", proxy.token);
         let rewritten =
-            hls::rewrite_playlist(&String::from_utf8_lossy(&body), &final_url, &|url| relay_url(&prefix, url, None));
+            hls::rewrite_playlist(&String::from_utf8_lossy(&text), &final_url, &|url| fetch_url(&prefix, url));
         let response = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, HLS_CONTENT_TYPE)
@@ -244,8 +367,184 @@ async fn relay(
         }
     }
 
-    let body = Body::from_stream(futures_util::stream::iter([Ok(first)]).chain(stream));
+    let body = Body::from_stream(futures_util::stream::iter([Ok(first)]).chain(body));
     with_cors(response.body(body).unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY)))
+}
+
+/// Serves an HLS stream as one continuous download.
+async fn linear(
+    State(proxy): State<Arc<Proxy>>,
+    Path((token, stream_id, _name)): Path<(String, String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    log_request("linear", &method, &headers);
+    if let Some(response) = preflight(&method) {
+        return response;
+    }
+    let Some(stream) = proxy.stream(&token, &stream_id) else { return empty(StatusCode::NOT_FOUND) };
+
+    let failed = |err: String| {
+        eprintln!("[proxy] {}: {err}", stream.target);
+        let unsupported = err == ENCRYPTED;
+        empty(if unsupported { StatusCode::UNSUPPORTED_MEDIA_TYPE } else { StatusCode::BAD_GATEWAY })
+    };
+
+    // TVs probe a stream with several HEAD and GET requests before playing it;
+    // only the first one pays for walking the master playlist.
+    let known = stream.linear_source.lock().unwrap().clone();
+    let (source, playlist) = match (known, method == Method::HEAD) {
+        (Some(source), true) => (source, None),
+        (Some(source), false) => match proxy.fetch_playlist(&stream.context, &source.playlist_url).await {
+            Ok((text, url)) => (source, Some(hls::parse_media_playlist(&text, &url))),
+            Err(err) => return failed(err),
+        },
+        (None, _) => match resolve_linear_source(&proxy, &stream).await {
+            Ok((source, playlist)) => (source, Some(playlist)),
+            Err(err) => return failed(err),
+        },
+    };
+
+    let response = Response::builder()
+        .header(header::CONTENT_TYPE, source.content_type)
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("transfermode.dlna.org", "Streaming")
+        .header("contentfeatures.dlna.org", DLNA_STREAM_FEATURES);
+
+    let body = match playlist {
+        Some(playlist) if method == Method::GET => {
+            // A small buffer: segments are downloaded only as fast as the TV consumes them.
+            let (chunks, receiver) = mpsc::channel(8);
+            tokio::spawn(pump_segments(proxy.clone(), stream.clone(), source.playlist_url, playlist, chunks));
+            Body::from_stream(futures_util::stream::unfold(receiver, |mut receiver| async {
+                receiver.recv().await.map(|chunk| (chunk, receiver))
+            }))
+        }
+        // HEAD: the body is never sent, but it must not look like a zero-byte
+        // file. A TV that reads `Content-Length: 0` gives up on the stream.
+        _ => Body::from_stream(futures_util::stream::empty::<Chunk>()),
+    };
+    response.body(body).unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY))
+}
+
+const ENCRYPTED: &str = "encrypted HLS cannot be flattened";
+
+/// Follows a master playlist to the variant worth playing and remembers it.
+async fn resolve_linear_source(proxy: &Proxy, stream: &Stream) -> Result<(LinearSource, hls::MediaPlaylist), String> {
+    let (mut text, mut url) = proxy.fetch_playlist(&stream.context, &stream.target).await?;
+    let info = hls::inspect_playlist(&text, &url);
+    if info.is_master {
+        let variant = info.best_variant().ok_or("master playlist without variants")?;
+        (text, url) = proxy.fetch_playlist(&stream.context, &variant.url).await?;
+    }
+    let playlist = hls::parse_media_playlist(&text, &url);
+    if playlist.encrypted {
+        return Err(ENCRYPTED.into());
+    }
+    let content_type = if playlist.init.is_some() { "video/mp4" } else { "video/mpeg" };
+    let source = LinearSource { playlist_url: url, content_type };
+    *stream.linear_source.lock().unwrap() = Some(source.clone());
+    Ok((source, playlist))
+}
+
+type Chunk = Result<Bytes, std::io::Error>;
+
+/// Feeds the segments of a media playlist into `chunks`, in order, polling the
+/// playlist for new ones while the stream is live. Ends when the stream does or
+/// when the TV stops listening.
+async fn pump_segments(
+    proxy: Arc<Proxy>,
+    stream: Arc<Stream>,
+    playlist_url: Url,
+    mut playlist: hls::MediaPlaylist,
+    chunks: mpsc::Sender<Chunk>,
+) {
+    let live_edge = |playlist: &hls::MediaPlaylist| {
+        playlist.media_sequence + playlist.segments.len().saturating_sub(LIVE_EDGE_SEGMENTS) as u64
+    };
+    // Sequence number of the next segment to send.
+    let mut next = if playlist.ended { playlist.media_sequence } else { live_edge(&playlist) };
+
+    if let Some(init) = &playlist.init {
+        if forward(&proxy, &stream.context, init, &chunks).await.is_err() {
+            return;
+        }
+    }
+
+    let mut last_progress = Instant::now();
+    loop {
+        let listed_until = playlist.media_sequence + playlist.segments.len() as u64;
+        if next < playlist.media_sequence {
+            // Fell behind: the segments in between are gone.
+            next = playlist.media_sequence;
+        } else if next > listed_until + 30 {
+            // The numbering restarted (the broadcast was restarted).
+            next = live_edge(&playlist);
+        }
+
+        let fresh = playlist.segments.iter().skip((next - playlist.media_sequence) as usize);
+        let mut sent_any = false;
+        for segment in fresh {
+            if forward(&proxy, &stream.context, segment, &chunks).await.is_err() {
+                return;
+            }
+            next += 1;
+            sent_any = true;
+        }
+
+        if playlist.ended || chunks.is_closed() {
+            return;
+        }
+        if sent_any {
+            last_progress = Instant::now();
+        } else if last_progress.elapsed() > LIVE_STALL_LIMIT {
+            return;
+        } else {
+            tokio::time::sleep(Duration::from_secs_f64((playlist.target_duration / 2.0).clamp(0.5, 3.0))).await;
+        }
+
+        let mut failures = 0;
+        playlist = loop {
+            match proxy.fetch_playlist(&stream.context, &playlist_url).await {
+                Ok((text, url)) => break hls::parse_media_playlist(&text, &url),
+                Err(err) => {
+                    failures += 1;
+                    if failures >= MAX_PLAYLIST_FAILURES || chunks.is_closed() {
+                        eprintln!("[proxy] {playlist_url}: {err}");
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        };
+    }
+}
+
+/// Streams one segment to the TV. `Err` means the TV went away; a segment the
+/// origin refuses is skipped, which the TV shows as a brief glitch.
+async fn forward(proxy: &Proxy, context: &StreamContext, url: &Url, chunks: &mpsc::Sender<Chunk>) -> Result<(), ()> {
+    let response = match proxy.request(context, url).send().await {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            eprintln!("[proxy] {url}: HTTP {}", response.status().as_u16());
+            return Ok(());
+        }
+        Err(err) => {
+            eprintln!("[proxy] {url}: {err}");
+            return Ok(());
+        }
+    };
+    let mut body = response.bytes_stream();
+    let mut sent = 0;
+    while let Some(chunk) = body.next().await {
+        let Ok(chunk) = chunk else { break };
+        sent += chunk.len();
+        chunks.send(Ok(chunk)).await.map_err(drop)?;
+    }
+    if debug_enabled() {
+        eprintln!("[proxy] sent {sent} bytes of {}", url.path());
+    }
+    Ok(())
 }
 
 fn empty(status: StatusCode) -> Response {
@@ -272,6 +571,7 @@ mod tests {
     use axum::routing::get;
 
     const PAGE: &str = "https://site.example/watch/1";
+    const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     /// A fake video site that only serves requests coming "from its own page".
     async fn spawn_origin() -> Url {
@@ -298,7 +598,11 @@ mod tests {
             packet[188] = 0x47;
             Response::builder().header(header::CONTENT_TYPE, "image/png").body(Body::from(packet)).unwrap()
         }
-        async fn video(headers: HeaderMap) -> Response {
+        async fn video(method: Method, headers: HeaderMap) -> Response {
+            // Like many real origins, this one does not answer HEAD.
+            if method != Method::GET {
+                return empty(StatusCode::METHOD_NOT_ALLOWED);
+            }
             match headers.get(header::RANGE) {
                 Some(range) if range == "bytes=2-4" => Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
@@ -306,7 +610,11 @@ mod tests {
                     .header(header::CONTENT_RANGE, "bytes 2-4/10")
                     .body(Body::from("234"))
                     .unwrap(),
-                _ => Response::builder().header(header::CONTENT_TYPE, "video/mp4").body(Body::from("0123456789")).unwrap(),
+                _ => Response::builder()
+                    .header(header::CONTENT_TYPE, "video/mp4")
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(Body::from("0123456789"))
+                    .unwrap(),
             }
         }
 
@@ -315,29 +623,27 @@ mod tests {
         let app = Router::new()
             .route("/live/index.m3u8", get(playlist))
             .route("/live/seg1.png", get(segment))
-            .route("/video.mp4", get(video));
+            .route("/video.mp4", any(video));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Url::parse(&format!("http://{address}/")).unwrap()
     }
 
-    async fn spawn_proxy(origin: &Url) -> (Arc<Proxy>, String) {
-        let proxy = Proxy::start().await.unwrap();
-        let context = proxy.register(StreamContext {
+    /// Headers a browser on the fake site's page would cause.
+    fn site_context(origin: &Url) -> StreamContext {
+        StreamContext {
             user_agent: Some("TestAgent/1.0".into()),
             referer: Some(PAGE.into()),
             cookies: Some((origin.host_str().unwrap().to_owned(), "session=1".into())),
-        });
-        (proxy, context)
+        }
     }
-
-    const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     #[tokio::test]
     async fn relays_hls_with_site_headers_and_rewrites_the_playlist() {
         let origin = spawn_origin().await;
-        let (proxy, context) = spawn_proxy(&origin).await;
-        let entry = proxy.url_for(LOCALHOST, &context, &origin.join("live/index.m3u8").unwrap(), "stream.m3u8");
-        assert!(entry.ends_with("/stream.m3u8"));
+        let proxy = Proxy::start().await.unwrap();
+        let stream = proxy.register(site_context(&origin), origin.join("live/index.m3u8").unwrap());
+        let entry = proxy.relay_url(LOCALHOST, &stream, "stream.m3u8");
+        assert_eq!(entry, format!("http://127.0.0.1:{}/{}/relay/{stream}/stream.m3u8", proxy.port, proxy.token));
 
         let response = reqwest::get(&entry).await.unwrap();
         assert_eq!(response.status(), 200);
@@ -347,7 +653,7 @@ mod tests {
 
         // The segment line now points back at the relay...
         let segment_url = playlist.lines().find(|line| !line.starts_with('#')).unwrap();
-        assert!(segment_url.starts_with(&format!("http://127.0.0.1:{}/{}/{context}/", proxy.port, proxy.token)));
+        assert!(segment_url.starts_with(&format!("http://127.0.0.1:{}/{}/fetch/{stream}/", proxy.port, proxy.token)));
         assert!(segment_url.ends_with("/seg1.png"));
 
         // ...and fetching it returns the origin's bytes, relabelled as MPEG-TS.
@@ -358,39 +664,142 @@ mod tests {
         assert_eq!((bytes.len(), bytes[0]), (376, 0x47));
     }
 
-    #[tokio::test]
-    async fn forwards_range_requests() {
-        let origin = spawn_origin().await;
-        let (proxy, context) = spawn_proxy(&origin).await;
-        let url = proxy.url_for(LOCALHOST, &context, &origin.join("video.mp4").unwrap(), "video.mp4");
+    /// A fake live broadcast: the playlist advances every time it is fetched and
+    /// ends on the third fetch. Segments contain their own name.
+    async fn spawn_live_origin() -> Url {
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let response = reqwest::Client::new().get(&url).header(header::RANGE, "bytes=2-4").send().await.unwrap();
+        async fn master() -> &'static str {
+            "#EXTM3U\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360\nlow/index.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\nhigh/index.m3u8\n"
+        }
+        async fn segment(Path((quality, name)): Path<(String, String)>) -> String {
+            format!("[{quality}/{name}]")
+        }
 
-        assert_eq!(response.status(), 206);
-        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 2-4/10");
-        assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");
-        assert_eq!(response.text().await.unwrap(), "234");
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let playlist = move || {
+            let fetches = fetches.clone();
+            async move {
+                match fetches.fetch_add(1, Ordering::SeqCst) {
+                    0 => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n\
+                          #EXTINF:1,\ns10.ts\n#EXTINF:1,\ns11.ts\n#EXTINF:1,\ns12.ts\n#EXTINF:1,\ns13.ts\n",
+                    // Nothing new yet.
+                    1 => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:11\n\
+                          #EXTINF:1,\ns11.ts\n#EXTINF:1,\ns12.ts\n#EXTINF:1,\ns13.ts\n",
+                    _ => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:12\n\
+                          #EXTINF:1,\ns12.ts\n#EXTINF:1,\ns13.ts\n#EXTINF:1,\ns14.ts\n#EXT-X-ENDLIST\n",
+                }
+            }
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/master.m3u8", get(master))
+            .route("/high/index.m3u8", get(playlist))
+            .route("/{quality}/{name}", get(segment));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Url::parse(&format!("http://{address}/")).unwrap()
     }
 
     #[tokio::test]
-    async fn rejects_unknown_tokens_contexts_and_targets() {
+    async fn flattens_live_hls_into_one_continuous_stream() {
+        let origin = spawn_live_origin().await;
+        let proxy = Proxy::start().await.unwrap();
+        let stream = proxy.register(StreamContext::default(), origin.join("master.m3u8").unwrap());
+        let url = proxy.linear_url(LOCALHOST, &stream, "stream.ts");
+
+        let response = reqwest::get(&url).await.unwrap();
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mpeg");
+        assert_eq!(response.headers()["transfermode.dlna.org"], "Streaming");
+        // Best variant, starting three segments before the live edge, each new
+        // segment exactly once, until the broadcast ends.
+        assert_eq!(response.text().await.unwrap(), "[high/s11.ts][high/s12.ts][high/s13.ts][high/s14.ts]");
+    }
+
+    #[tokio::test]
+    async fn linear_probes_do_not_look_like_empty_files() {
+        let origin = spawn_live_origin().await;
+        let proxy = Proxy::start().await.unwrap();
+        let stream = proxy.register(StreamContext::default(), origin.join("master.m3u8").unwrap());
+        let url = proxy.linear_url(LOCALHOST, &stream, "stream.ts");
+        let client = reqwest::Client::new();
+
+        // TVs send HEAD both before and after their first GET.
+        for _ in 0..2 {
+            let head = client.head(&url).send().await.unwrap();
+            assert_eq!(head.status(), 200);
+            assert_eq!(head.headers()[header::CONTENT_TYPE], "video/mpeg");
+            assert_eq!(head.headers().get(header::CONTENT_LENGTH), None);
+        }
+        // Probing must not consume the broadcast: playback still starts at the live edge.
+        let body = client.get(&url).send().await.unwrap().text().await.unwrap();
+        assert!(body.starts_with("[high/s11.ts]"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn linear_streams_need_a_real_playlist() {
         let origin = spawn_origin().await;
-        let (proxy, context) = spawn_proxy(&origin).await;
-        let target = origin.join("video.mp4").unwrap();
-        let good = proxy.url_for(LOCALHOST, &context, &target, "video.mp4");
+        let proxy = Proxy::start().await.unwrap();
+        let stream = proxy.register(site_context(&origin), origin.join("video.mp4").unwrap());
+        let url = proxy.linear_url(LOCALHOST, &stream, "stream.ts");
+        assert_eq!(reqwest::get(&url).await.unwrap().status(), 502);
+    }
+
+    #[tokio::test]
+    async fn relays_files_with_ranges_and_answers_head_itself() {
+        let origin = spawn_origin().await;
+        let proxy = Proxy::start().await.unwrap();
+        let stream = proxy.register(site_context(&origin), origin.join("video.mp4").unwrap());
+        let url = proxy.relay_url(LOCALHOST, &stream, "video.mp4");
+        let client = reqwest::Client::new();
+
+        let ranged = client.get(&url).header(header::RANGE, "bytes=2-4").send().await.unwrap();
+        assert_eq!(ranged.status(), 206);
+        assert_eq!(ranged.headers()[header::CONTENT_RANGE], "bytes 2-4/10");
+        assert_eq!(ranged.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(ranged.text().await.unwrap(), "234");
+
+        // The origin refuses HEAD; the TV still gets the file's size and type.
+        let head = client.head(&url).send().await.unwrap();
+        assert_eq!(head.status(), 200);
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], "10");
+        assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(head.headers()["contentfeatures.dlna.org"], DLNA_FILE_FEATURES);
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_tokens_streams_and_targets() {
+        let origin = spawn_origin().await;
+        let proxy = Proxy::start().await.unwrap();
+        let stream = proxy.register(site_context(&origin), origin.join("video.mp4").unwrap());
+        let good = proxy.relay_url(LOCALHOST, &stream, "video.mp4");
+        assert_eq!(reqwest::get(&good).await.unwrap().status(), 200);
 
         let wrong_token = good.replace(&proxy.token, "0000");
         assert_eq!(reqwest::get(&wrong_token).await.unwrap().status(), 404);
 
-        let wrong_context = good.replace(&context, "0000");
-        assert_eq!(reqwest::get(&wrong_context).await.unwrap().status(), 404);
+        let wrong_stream = good.replace(&stream, "0000");
+        assert_eq!(reqwest::get(&wrong_stream).await.unwrap().status(), 404);
 
-        let not_http = relay_url(
-            &format!("http://127.0.0.1:{}/{}/{context}", proxy.port, proxy.token),
-            &Url::parse("file:///etc/hosts").unwrap(),
-            Some("x"),
-        );
+        let prefix = format!("http://127.0.0.1:{}/{}/fetch/{stream}", proxy.port, proxy.token);
+        let not_http = fetch_url(&prefix, &Url::parse("file:///etc/hosts").unwrap());
         assert_eq!(reqwest::get(&not_http).await.unwrap().status(), 400);
+    }
+
+    #[tokio::test]
+    async fn forgets_old_streams() {
+        let proxy = Proxy::start().await.unwrap();
+        let target = Url::parse("http://127.0.0.1:9/video.mp4").unwrap();
+        let first = proxy.register(StreamContext::default(), target.clone());
+        for _ in 0..MAX_STREAMS {
+            proxy.register(StreamContext::default(), target.clone());
+        }
+        assert!(proxy.stream(&proxy.token, &first).is_none());
     }
 
     #[tokio::test]
@@ -398,8 +807,8 @@ mod tests {
         let origin = spawn_origin().await;
         let proxy = Proxy::start().await.unwrap();
         // No referer registered: the fake site refuses.
-        let context = proxy.register(StreamContext::default());
-        let url = proxy.url_for(LOCALHOST, &context, &origin.join("live/index.m3u8").unwrap(), "stream.m3u8");
+        let stream = proxy.register(StreamContext::default(), origin.join("live/index.m3u8").unwrap());
+        let url = proxy.relay_url(LOCALHOST, &stream, "stream.m3u8");
         assert_eq!(reqwest::get(&url).await.unwrap().status(), 403);
     }
 }
