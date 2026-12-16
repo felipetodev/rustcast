@@ -276,7 +276,7 @@ function renderMedia() {
     list.append(
       el(
         'li',
-        { class: 'media', title: item.url },
+        { class: 'media' },
         el(
           'div',
           { class: 'info' },
@@ -325,24 +325,50 @@ function currentPosition() {
   return playback.duration ? Math.min(position, playback.duration) : position;
 }
 
-let volumeTimer;
 function control(action, value) {
   return run('playback_control', { action, value });
 }
+
+// The panel is rebuilt only when its layout changes; position and volume are
+// updated in place so sliders are not replaced while they are being used.
+let playbackLayout = '';
+let volumeTimer;
+let volumeTouchedAt = 0;
 
 function renderPlayback() {
   const { playback } = state;
   const section = $('now-playing');
   const finished = !playback || (playback.state === 'stopped' && !playback.error);
   section.hidden = finished;
-  if (finished) return;
-
-  const box = $('playback');
-  // Do not rebuild sliders while they are being dragged.
-  if (box.contains(document.activeElement) && document.activeElement.type === 'range') {
-    updateClock();
+  if (finished) {
+    playbackLayout = '';
     return;
   }
+
+  const seekable = Boolean(playback.duration && !playback.live);
+  const layout = JSON.stringify([
+    playback.device_id,
+    playback.title,
+    playback.state,
+    playback.error,
+    playback.volume != null,
+    seekable && Math.floor(playback.duration),
+  ]);
+  if (layout !== playbackLayout) {
+    playbackLayout = layout;
+    buildPlayback(playback, seekable);
+  }
+
+  const volume = $('volume');
+  // Leave the slider alone right after the user moved it: the TV takes a moment to report the new level.
+  if (volume && playback.volume != null && Date.now() - volumeTouchedAt > 4000) {
+    volume.value = String(Math.round(playback.volume * 100));
+  }
+  updateClock();
+}
+
+function buildPlayback(playback, seekable) {
+  const box = $('playback');
   box.replaceChildren();
 
   const failed = Boolean(playback.error);
@@ -367,6 +393,7 @@ function renderPlayback() {
     {
       class: 'icon-button',
       title: playing ? 'Pausar' : 'Reproducir',
+      'aria-label': playing ? 'Pausar' : 'Reproducir',
       disabled: waiting,
       onclick: () => control(playing ? 'pause' : 'play'),
     },
@@ -374,14 +401,22 @@ function renderPlayback() {
   );
   const stop = el(
     'button',
-    { class: 'icon-button stop', title: 'Detener', onclick: () => control('stop') },
+    { class: 'icon-button stop', title: 'Detener', 'aria-label': 'Detener', onclick: () => control('stop') },
     icon(ICONS.stop)
   );
   const controls = el('div', { class: 'controls' }, toggle, stop);
   if (playback.volume != null) {
-    const volume = el('input', { type: 'range', min: '0', max: '100', title: 'Volumen del TV' });
+    const volume = el('input', {
+      id: 'volume',
+      type: 'range',
+      min: '0',
+      max: '100',
+      title: 'Volumen del TV',
+      'aria-label': 'Volumen del TV',
+    });
     volume.value = String(Math.round(playback.volume * 100));
     volume.addEventListener('input', () => {
+      volumeTouchedAt = Date.now();
       clearTimeout(volumeTimer);
       volumeTimer = setTimeout(() => control('volume', Number(volume.value) / 100), 150);
     });
@@ -389,29 +424,31 @@ function renderPlayback() {
   }
   box.append(controls);
 
-  if (playback.duration && !playback.live) {
-    const seek = el('input', { id: 'seek', type: 'range', min: '0', max: String(Math.floor(playback.duration)) });
-    seek.value = String(Math.floor(currentPosition()));
+  if (seekable) {
+    const seek = el('input', {
+      id: 'seek',
+      type: 'range',
+      min: '0',
+      max: String(Math.floor(playback.duration)),
+      'aria-label': 'Posición',
+    });
+    seek.addEventListener('input', () => (seekTouchedAt = Date.now()));
     seek.addEventListener('change', () => control('seek', Number(seek.value)));
     box.append(
-      el(
-        'div',
-        { class: 'slider-row' },
-        el('span', { id: 'position' }, clock(currentPosition())),
-        seek,
-        el('span', {}, clock(playback.duration))
-      )
+      el('div', { class: 'slider-row' }, el('span', { id: 'position' }), seek, el('span', {}, clock(playback.duration)))
     );
   } else if (!waiting) {
-    box.append(el('div', { class: 'slider-row' }, el('span', { id: 'position' }, clock(currentPosition()))));
+    box.append(el('div', { class: 'slider-row' }, el('span', { id: 'position' })));
   }
 }
+
+let seekTouchedAt = 0;
 
 function updateClock() {
   const position = $('position');
   if (position) position.textContent = clock(currentPosition());
   const seek = $('seek');
-  if (seek && document.activeElement !== seek) seek.value = String(Math.floor(currentPosition()));
+  if (seek && Date.now() - seekTouchedAt > 4000) seek.value = String(Math.floor(currentPosition()));
 }
 
 // ---- Wiring ---------------------------------------------------------------------
