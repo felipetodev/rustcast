@@ -37,7 +37,7 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use url::Url;
 
-use crate::hls;
+use crate::{hls, remux::Transmuxer};
 
 const MAX_STREAMS: usize = 8;
 const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
@@ -47,6 +47,8 @@ const HLS_CONTENT_TYPE: &str = "application/vnd.apple.mpegurl";
 /// has something to buffer right away.
 const LIVE_EDGE_SEGMENTS: usize = 3;
 /// A live stream that publishes nothing new for this long is considered over.
+/// Size of the pieces a repackaged segment is sent in: whole 188-byte packets.
+const REPACKAGED_CHUNK: usize = 188 * 348;
 const LIVE_STALL_LIMIT: Duration = Duration::from_secs(60);
 const MAX_PLAYLIST_FAILURES: u32 = 5;
 
@@ -90,7 +92,6 @@ struct Stream {
 #[derive(Clone)]
 struct LinearSource {
     playlist_url: Url,
-    content_type: &'static str,
 }
 
 #[derive(Default)]
@@ -410,7 +411,8 @@ async fn linear(
     };
 
     let response = Response::builder()
-        .header(header::CONTENT_TYPE, source.content_type)
+        // Always a transport stream: fragmented-MP4 segments are repackaged as one.
+        .header(header::CONTENT_TYPE, "video/mpeg")
         .header(header::CACHE_CONTROL, "no-cache")
         .header("transfermode.dlna.org", "Streaming")
         .header("contentfeatures.dlna.org", DLNA_STREAM_FEATURES);
@@ -445,8 +447,7 @@ async fn resolve_linear_source(proxy: &Proxy, stream: &Stream) -> Result<(Linear
     if playlist.encrypted {
         return Err(ENCRYPTED.into());
     }
-    let content_type = if playlist.init.is_some() { "video/mp4" } else { "video/mpeg" };
-    let source = LinearSource { playlist_url: url, content_type };
+    let source = LinearSource { playlist_url: url };
     *stream.linear_source.lock().unwrap() = Some(source.clone());
     Ok((source, playlist))
 }
@@ -469,11 +470,7 @@ async fn pump_segments(
     // Sequence number of the next segment to send.
     let mut next = if playlist.ended { playlist.media_sequence } else { live_edge(&playlist) };
 
-    if let Some(init) = &playlist.init {
-        if forward(&proxy, &stream.context, init, &chunks).await.is_err() {
-            return;
-        }
-    }
+    let mut repackager = Repackager::default();
 
     let mut last_progress = Instant::now();
     loop {
@@ -486,10 +483,15 @@ async fn pump_segments(
             next = live_edge(&playlist);
         }
 
-        let fresh = playlist.segments.iter().skip((next - playlist.media_sequence) as usize);
+        let fresh = playlist.segments.iter().enumerate().skip((next - playlist.media_sequence) as usize);
         let mut sent_any = false;
-        for segment in fresh {
-            if forward(&proxy, &stream.context, segment, &chunks).await.is_err() {
+        for (index, segment) in fresh {
+            let sent = match playlist.init_for(index) {
+                // Fragmented MP4: TVs want a transport stream.
+                Some(init) => repackager.forward(&proxy, &stream.context, init, segment, &chunks).await,
+                None => forward(&proxy, &stream.context, segment, &chunks).await,
+            };
+            if sent.is_err() {
                 return;
             }
             next += 1;
@@ -549,6 +551,73 @@ async fn forward(proxy: &Proxy, context: &StreamContext, url: &Url, chunks: &mps
         eprintln!("[proxy] sent {sent} bytes of {}", url.path());
     }
     Ok(())
+}
+
+/// Sends fragmented-MP4 segments to the TV as a transport stream.
+#[derive(Default)]
+struct Repackager {
+    /// The initialization section in use and the converter set up from it.
+    current: Option<(Url, Transmuxer)>,
+    /// An initialization section that could not be used: its segments are skipped.
+    unusable: Option<Url>,
+}
+
+impl Repackager {
+    /// Like [`forward`], for a segment that needs the initialization section `init`.
+    async fn forward(
+        &mut self,
+        proxy: &Proxy,
+        context: &StreamContext,
+        init: &Url,
+        segment: &Url,
+        chunks: &mpsc::Sender<Chunk>,
+    ) -> Result<(), ()> {
+        if self.unusable.as_ref() == Some(init) {
+            return Ok(());
+        }
+        if self.current.as_ref().is_none_or(|(current, _)| current != init) {
+            let Some(section) = download(proxy, context, init).await else { return Ok(()) };
+            let prepared = match &mut self.current {
+                // Different content spliced into the stream (an advert, say).
+                Some((current, transmuxer)) => transmuxer.splice(&section).map(|()| *current = init.clone()),
+                None => Transmuxer::new(&section).map(|transmuxer| self.current = Some((init.clone(), transmuxer))),
+            };
+            if let Err(err) = prepared {
+                eprintln!("[proxy] {init}: {err}");
+                self.unusable = Some(init.clone());
+                // Nothing playable so far: there is no point in keeping the TV waiting.
+                return if self.current.is_some() { Ok(()) } else { Err(()) };
+            }
+        }
+        let Some((_, transmuxer)) = &mut self.current else { return Ok(()) };
+        let Some(data) = download(proxy, context, segment).await else { return Ok(()) };
+        let packets = Bytes::from(transmuxer.push(&data));
+        if debug_enabled() {
+            eprintln!("[proxy] repackaged {} bytes of {} into {}", data.len(), segment.path(), packets.len());
+        }
+        // In pieces, so the TV's pace decides how far ahead segments are downloaded.
+        for start in (0..packets.len()).step_by(REPACKAGED_CHUNK) {
+            let end = (start + REPACKAGED_CHUNK).min(packets.len());
+            chunks.send(Ok(packets.slice(start..end))).await.map_err(drop)?;
+        }
+        Ok(())
+    }
+}
+
+/// Downloads a whole segment. `None` when the origin refuses it.
+async fn download(proxy: &Proxy, context: &StreamContext, url: &Url) -> Option<Bytes> {
+    let response = match proxy.request(context, url).send().await {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            eprintln!("[proxy] {url}: HTTP {}", response.status().as_u16());
+            return None;
+        }
+        Err(err) => {
+            eprintln!("[proxy] {url}: {err}");
+            return None;
+        }
+    };
+    response.bytes().await.ok()
 }
 
 fn empty(status: StatusCode) -> Response {
@@ -729,6 +798,34 @@ mod tests {
         // Best variant, starting three segments before the live edge, each new
         // segment exactly once, until the broadcast ends.
         assert_eq!(response.text().await.unwrap(), "[high/s11.ts][high/s12.ts][high/s13.ts][high/s14.ts]");
+    }
+
+    #[tokio::test]
+    async fn repackages_fragmented_mp4_streams_as_a_transport_stream() {
+        use crate::remux::tests::{fragment, init, nal_units};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+                        #EXTINF:2,\n1.m4s\n#EXTINF:2,\n2.m4s\n#EXT-X-ENDLIST\n";
+        let segment = |time: u64| fragment(1, time, 3000, &[&nal_units(&[&[0x65, 1, 2, 3]])]);
+        let app = Router::new()
+            .route("/index.m3u8", get(move || async move { ([(header::CONTENT_TYPE, HLS_CONTENT_TYPE)], playlist) }))
+            .route("/init.mp4", get(|| async { init() }))
+            .route("/1.m4s", get(move || async move { segment(0) }))
+            .route("/2.m4s", get(move || async move { segment(3000) }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let proxy = Proxy::start().await.unwrap();
+        let target = Url::parse(&format!("http://{address}/index.m3u8")).unwrap();
+        let stream = proxy.register(StreamContext::default(), target);
+        let response = reqwest::get(proxy.linear_url(LOCALHOST, &stream, "stream.ts")).await.unwrap();
+
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mpeg");
+        let body = response.bytes().await.unwrap();
+        // Per segment: the two tables twice (at the start and before the key frame) and the frame.
+        assert_eq!(body.len(), 2 * 5 * 188);
+        assert!(body.chunks(188).all(|packet| packet[0] == 0x47));
     }
 
     #[tokio::test]

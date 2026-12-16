@@ -166,12 +166,22 @@ pub struct MediaPlaylist {
     /// Longest segment duration, in seconds; also how often live playlists refresh.
     pub target_duration: f64,
     pub segments: Vec<Url>,
-    /// Initialization section of fragmented-MP4 streams.
+    /// Initialization section of fragmented-MP4 streams (the latest one listed).
     pub init: Option<Url>,
+    /// Every initialization section listed, with the index of the first
+    /// segment it applies to: spliced-in content (adverts) brings its own.
+    pub inits: Vec<(usize, Url)>,
     /// No more segments will be added.
     pub ended: bool,
     /// Segments are encrypted and cannot simply be concatenated.
     pub encrypted: bool,
+}
+
+impl MediaPlaylist {
+    /// The initialization section the segment at `index` needs, if it needs one.
+    pub fn init_for(&self, index: usize) -> Option<&Url> {
+        self.inits.iter().rev().find(|(first, _)| *first <= index).map(|(_, url)| url)
+    }
 }
 
 pub fn parse_media_playlist(body: &str, base: &Url) -> MediaPlaylist {
@@ -184,6 +194,7 @@ pub fn parse_media_playlist(body: &str, base: &Url) -> MediaPlaylist {
         } else if let Some(attributes) = line.strip_prefix("#EXT-X-MAP:") {
             let uri = attributes.split("URI=\"").nth(1).and_then(|rest| rest.split('"').next());
             playlist.init = uri.and_then(|uri| base.join(uri).ok());
+            playlist.inits.extend(playlist.init.clone().map(|init| (playlist.segments.len(), init)));
         } else if let Some(attributes) = line.strip_prefix("#EXT-X-KEY:") {
             playlist.encrypted = !attributes.contains("METHOD=NONE");
         } else if line.starts_with("#EXT-X-ENDLIST") {
@@ -330,6 +341,7 @@ mod tests {
         assert_eq!(playlist.media_sequence, 120);
         assert_eq!(playlist.target_duration, 6.0);
         assert_eq!(playlist.init, Some(base.join("init.mp4").unwrap()));
+        assert_eq!(playlist.init_for(1), Some(&base.join("init.mp4").unwrap()));
         assert_eq!(playlist.segments, [base.join("seg120.m4s").unwrap(), base.join("seg121.m4s").unwrap()]);
         assert!(!playlist.ended && !playlist.encrypted);
 
@@ -338,6 +350,16 @@ mod tests {
             &base,
         );
         assert!(vod.ended && vod.encrypted);
+        assert_eq!(vod.init_for(0), None);
+
+        // Spliced-in content has an initialization section of its own.
+        let spliced = parse_media_playlist(
+            "#EXTM3U\n#EXT-X-MAP:URI=\"show.mp4\"\n#EXTINF:2,\n1.m4s\n\
+             #EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"advert.mp4\"\n#EXTINF:2,\n2.m4s\n#EXTINF:2,\n3.m4s\n",
+            &base,
+        );
+        let inits: Vec<&str> = (0..3).map(|index| spliced.init_for(index).unwrap().path()).collect();
+        assert_eq!(inits, ["/live/show.mp4", "/live/advert.mp4", "/live/advert.mp4"]);
     }
 
     #[test]

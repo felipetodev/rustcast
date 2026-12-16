@@ -342,9 +342,6 @@ async fn prepare(state: &AppState, device: &Device, item: &DetectedMedia) -> Res
                 DeviceKind::Dlna if probe.separate_audio => {
                     Err("Este video trae el sonido por separado y este TV no puede reproducirlo.".into())
                 }
-                DeviceKind::Dlna if probe.fmp4 => {
-                    Ok(spec(state.proxy.linear_url(local_ip, &stream, "stream.mp4"), "video/mp4", true, false))
-                }
                 DeviceKind::Dlna => {
                     Ok(spec(state.proxy.linear_url(local_ip, &stream, "stream.ts"), "video/mpeg", true, false))
                 }
