@@ -1,0 +1,31 @@
+[package]
+name = "rustcast"
+version = "0.1.0"
+description = "Browse the web and cast the video you find to your TV"
+edition = "2021"
+rust-version = "1.92"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# `unstable` enables multiple webviews in one window: the app UI plus the embedded browser.
+tauri = { version = "2", features = ["unstable"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio-rustls = "0.26"
+prost = "0.14"
+mdns-sd = "0.23"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
+reqwest = { version = "0.13", features = ["stream", "gzip", "brotli", "deflate"] }
+roxmltree = "0.21"
+url = "2"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+futures-util = "0.3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

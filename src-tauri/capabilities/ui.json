@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "ui",
+  "description": "Permissions for the app's own interface.",
+  "webviews": ["ui"],
+  "permissions": ["core:default"]
+}

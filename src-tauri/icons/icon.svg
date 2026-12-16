@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ff7a3d"/>
+      <stop offset="1" stop-color="#c2410c"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
+  <!-- TV outline -->
+  <path d="M262 330h500a40 40 0 0 1 40 40v284a40 40 0 0 1-40 40H560"
+        fill="none" stroke="#fff" stroke-width="52" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M262 330a40 40 0 0 0-40 40v40"
+        fill="none" stroke="#fff" stroke-width="52" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- cast waves -->
+  <circle cx="240" cy="676" r="34" fill="#fff"/>
+  <path d="M222 562a132 132 0 0 1 132 132" fill="none" stroke="#fff" stroke-width="52" stroke-linecap="round"/>
+  <path d="M222 470a224 224 0 0 1 224 224" fill="none" stroke="#fff" stroke-width="52" stroke-linecap="round"/>
+</svg>
