@@ -16,7 +16,10 @@ use mdns_sd::{ServiceDaemon, ServiceEvent};
 use tokio::{net::UdpSocket, sync::Notify};
 use url::Url;
 
-use crate::devices::{Device, DeviceKind, DeviceRegistry, DlnaEndpoints};
+use crate::{
+    devices::{Device, DeviceKind, DeviceRegistry, DlnaEndpoints},
+    proxy::debug_enabled,
+};
 
 const CAST_SERVICE: &str = "_googlecast._tcp.local.";
 const SSDP_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250)), 1900);
@@ -165,10 +168,24 @@ async fn ssdp_search() -> Vec<Url> {
         let request = request.clone();
         async move {
             let mut locations = Vec::new();
-            let Ok(socket) = UdpSocket::bind((ip, 0)).await else { return locations };
+            let socket = match UdpSocket::bind((ip, 0)).await {
+                Ok(socket) => socket,
+                Err(err) => {
+                    if debug_enabled() {
+                        eprintln!("[discovery] cannot search from {ip}: {err}");
+                    }
+                    return locations;
+                }
+            };
             // UDP is lossy: ask twice.
             for _ in 0..2 {
-                let _ = socket.send_to(request.as_bytes(), SSDP_ADDR).await;
+                // "No route to host" here usually means macOS is denying the
+                // app access to the local network.
+                if let Err(err) = socket.send_to(request.as_bytes(), SSDP_ADDR).await {
+                    if debug_enabled() {
+                        eprintln!("[discovery] cannot search from {ip}: {err}");
+                    }
+                }
             }
             let deadline = tokio::time::Instant::now() + SSDP_LISTEN;
             let mut buf = [0u8; 2048];

@@ -30,6 +30,11 @@ cargo tauri build        # build RustCast.app and a .dmg into src-tauri/target/r
 The first time you cast, the TV may ask whether to allow the connection: accept it
 on the TV. macOS will also ask to let RustCast find devices on your local network.
 
+The bundle is ad-hoc signed (`signingIdentity: "-"`). macOS only grants local
+network access to a properly signed app, so an unsigned build finds no TVs. If the
+list stays empty, check System Settings → Privacy & Security → Local Network, and
+run with `RUSTCAST_DEBUG=1` to log why a search failed.
+
 ## How it works
 
 ```
