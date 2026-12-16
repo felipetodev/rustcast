@@ -1,9 +1,12 @@
 // Prevents an extra console window on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cast;
 mod devices;
 mod discovery;
+mod dlna;
 mod hls;
+mod playback;
 mod proxy;
 
 use tauri::{webview::WebviewBuilder, window::WindowBuilder, LogicalPosition, LogicalSize, WebviewUrl};
