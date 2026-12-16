@@ -323,8 +323,12 @@ async fn relay(
         return with_cors(response.body(body).unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY)));
     }
 
-    let content_type =
-        upstream.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let mut body = upstream.bytes_stream();
     // Peek at the first bytes: sites often mislabel playlists and segments.
     let first = match body.next().await {
@@ -683,13 +687,19 @@ mod tests {
             let fetches = fetches.clone();
             async move {
                 match fetches.fetch_add(1, Ordering::SeqCst) {
-                    0 => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n\
-                          #EXTINF:1,\ns10.ts\n#EXTINF:1,\ns11.ts\n#EXTINF:1,\ns12.ts\n#EXTINF:1,\ns13.ts\n",
+                    0 => {
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n\
+                          #EXTINF:1,\ns10.ts\n#EXTINF:1,\ns11.ts\n#EXTINF:1,\ns12.ts\n#EXTINF:1,\ns13.ts\n"
+                    }
                     // Nothing new yet.
-                    1 => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:11\n\
-                          #EXTINF:1,\ns11.ts\n#EXTINF:1,\ns12.ts\n#EXTINF:1,\ns13.ts\n",
-                    _ => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:12\n\
-                          #EXTINF:1,\ns12.ts\n#EXTINF:1,\ns13.ts\n#EXTINF:1,\ns14.ts\n#EXT-X-ENDLIST\n",
+                    1 => {
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:11\n\
+                          #EXTINF:1,\ns11.ts\n#EXTINF:1,\ns12.ts\n#EXTINF:1,\ns13.ts\n"
+                    }
+                    _ => {
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:12\n\
+                          #EXTINF:1,\ns12.ts\n#EXTINF:1,\ns13.ts\n#EXTINF:1,\ns14.ts\n#EXT-X-ENDLIST\n"
+                    }
                 }
             }
         };

@@ -100,7 +100,8 @@ pub fn resolve_input(input: &str) -> Option<Url> {
     let host = input.split(['/', '?', '#']).next().unwrap_or(input);
     let host_name = host.rsplit_once(':').map_or(host, |(name, _port)| name);
     let looks_like_address = !input.contains(char::is_whitespace)
-        && (host_name == "localhost" || (host_name.contains('.') && !host_name.starts_with('.') && !host_name.ends_with('.')));
+        && (host_name == "localhost"
+            || (host_name.contains('.') && !host_name.starts_with('.') && !host_name.ends_with('.')));
     if looks_like_address {
         // Local devices rarely speak HTTPS.
         let local = host_name == "localhost" || host_name.parse::<std::net::Ipv4Addr>().is_ok();

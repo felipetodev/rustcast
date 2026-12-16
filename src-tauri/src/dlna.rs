@@ -15,6 +15,9 @@ use crate::{
 const AV_TRANSPORT: &str = "urn:schemas-upnp-org:service:AVTransport:1";
 const RENDERING_CONTROL: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How long the TV may sit idle after being told to play before giving up on it.
+const START_TIMEOUT: Duration = Duration::from_secs(20);
+const CANNOT_PLAY: &str = "El TV no pudo reproducir este video.";
 /// Consecutive failed polls before the TV is considered gone.
 const MAX_FAILED_POLLS: u32 = 5;
 
@@ -48,7 +51,9 @@ impl Renderer {
 
 /// Drives one DLNA renderer until the session is stopped or dropped.
 pub async fn run(device: Device, mut commands: mpsc::UnboundedReceiver<Command>, mut status: StatusReporter) {
-    let Some(endpoints) = device.dlna.clone() else { return status.fail("Dispositivo DLNA sin servicio de reproducción.") };
+    let Some(endpoints) = device.dlna.clone() else {
+        return status.fail("Dispositivo DLNA sin servicio de reproducción.");
+    };
     let Ok(http) = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build() else {
         return status.fail("No se pudo iniciar la conexión con el TV.");
     };
@@ -56,7 +61,12 @@ pub async fn run(device: Device, mut commands: mpsc::UnboundedReceiver<Command>,
         Renderer { http, av_transport: endpoints.av_transport, rendering_control: endpoints.rendering_control };
 
     let mut poll = tokio::time::interval(POLL_INTERVAL);
+    // Something was sent to the TV and its progress is being followed.
     let mut loaded = false;
+    let mut loaded_at = tokio::time::Instant::now();
+    // What the TV has done with it so far.
+    let mut started_loading = false;
+    let mut played = false;
     let mut failed_polls = 0;
 
     loop {
@@ -67,10 +77,13 @@ pub async fn run(device: Device, mut commands: mpsc::UnboundedReceiver<Command>,
                     Some(Command::Load(media)) => {
                         status.loading(&media);
                         loaded = true;
+                        loaded_at = tokio::time::Instant::now();
+                        started_loading = false;
+                        played = false;
                         renderer.load(&media).await.map_err(|err| {
                             loaded = false;
                             eprintln!("[dlna] load failed: {err}");
-                            "El TV no pudo reproducir este video.".to_owned()
+                            CANNOT_PLAY.to_owned()
                         })
                     }
                     Some(Command::Play) => renderer.transport("Play", &[("Speed", "1")]).await.map(drop),
@@ -105,13 +118,39 @@ pub async fn run(device: Device, mut commands: mpsc::UnboundedReceiver<Command>,
                 match renderer.transport("GetTransportInfo", &[]).await {
                     Ok(info) => {
                         failed_polls = 0;
+                        let transport_state = xml_value(&info, "CurrentTransportState");
                         if crate::proxy::debug_enabled() {
-                            eprintln!("[dlna] transport state: {:?}", xml_value(&info, "CurrentTransportState"));
+                            eprintln!("[dlna] transport state: {transport_state:?}");
                         }
+                        let state = match transport_state.as_deref().and_then(player_state) {
+                            Some(PlayerState::Stopped) if played => {
+                                // Finished, or stopped with the TV's remote.
+                                loaded = false;
+                                Some(PlayerState::Stopped)
+                            }
+                            Some(PlayerState::Stopped) if started_loading || loaded_at.elapsed() > START_TIMEOUT => {
+                                // The TV tried and gave up, or never reacted.
+                                loaded = false;
+                                status.fail(CANNOT_PLAY);
+                                continue;
+                            }
+                            // Not reacting yet: TVs take a moment, more so if they ask for permission.
+                            Some(PlayerState::Stopped) => None,
+                            Some(PlayerState::Buffering) => {
+                                started_loading = true;
+                                Some(PlayerState::Buffering)
+                            }
+                            Some(state) => {
+                                played = true;
+                                Some(state)
+                            }
+                            None => None,
+                        };
+
                         let position = renderer.transport("GetPositionInfo", &[]).await.unwrap_or_default();
                         let volume = renderer.rendering("GetVolume", &[("Channel", "Master")]).await.ok();
                         status.update(|status| {
-                            if let Some(state) = xml_value(&info, "CurrentTransportState").and_then(|s| player_state(&s)) {
+                            if let Some(state) = state {
                                 status.state = state;
                             }
                             if let Some(seconds) = xml_value(&position, "RelTime").and_then(|t| parse_time(&t)) {

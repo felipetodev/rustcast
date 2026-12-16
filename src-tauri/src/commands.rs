@@ -52,6 +52,15 @@ impl AppState {
     }
 }
 
+impl AppState {
+    /// Stops whatever is playing on the TV and lets go of it.
+    pub fn stop_playback(&self) {
+        if let Some(session) = self.session.lock().unwrap().take() {
+            session.stop();
+        }
+    }
+}
+
 // ---- Events sent to the interface ------------------------------------------
 
 pub fn emit_devices(app: &AppHandle) {
@@ -211,7 +220,12 @@ pub fn clear_media(app: AppHandle, state: State<'_, AppState>) {
 
 /// Sends a detected video to a TV.
 #[tauri::command]
-pub async fn cast(app: AppHandle, state: State<'_, AppState>, device_id: String, media_id: String) -> Result<(), String> {
+pub async fn cast(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: String,
+    media_id: String,
+) -> Result<(), String> {
     let device = state.devices.get(&device_id).ok_or("Ese TV ya no está disponible en la red.")?;
     let item = state.media.get(&media_id).ok_or("Ese video ya no está disponible. Recarga la página.")?;
     let spec = prepare(&state, &device, &item).await?;
@@ -263,9 +277,9 @@ async fn prepare(state: &AppState, device: &Device, item: &DetectedMedia) -> Res
 
     match (item.kind, device.kind) {
         (MediaKind::Hls, kind) => {
-            let probe = media::probe_hls(&state.proxy, &item.context, &url)
-                .await
-                .map_err(|err| format!("No se pudo abrir el stream ({err}). Recarga la página e inténtalo de nuevo."))?;
+            let probe = media::probe_hls(&state.proxy, &item.context, &url).await.map_err(|err| {
+                format!("No se pudo abrir el stream ({err}). Recarga la página e inténtalo de nuevo.")
+            })?;
             let stream = state.proxy.register(item.context.clone(), url);
             match kind {
                 DeviceKind::Chromecast => {
@@ -285,11 +299,12 @@ async fn prepare(state: &AppState, device: &Device, item: &DetectedMedia) -> Res
             }
         }
         (MediaKind::File, _) => {
-            let (name, content_type) = match url.path().rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase()) {
-                Some(extension) if extension == "webm" => ("video.webm", "video/webm"),
-                Some(extension) if extension == "mkv" => ("video.mkv", "video/x-matroska"),
-                _ => ("video.mp4", "video/mp4"),
-            };
+            let (name, content_type) =
+                match url.path().rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase()) {
+                    Some(extension) if extension == "webm" => ("video.webm", "video/webm"),
+                    Some(extension) if extension == "mkv" => ("video.mkv", "video/x-matroska"),
+                    _ => ("video.mp4", "video/mp4"),
+                };
             let stream = state.proxy.register(item.context.clone(), url);
             Ok(spec(state.proxy.relay_url(local_ip, &stream, name), content_type, false, false))
         }
@@ -302,7 +317,7 @@ async fn prepare(state: &AppState, device: &Device, item: &DetectedMedia) -> Res
 /// Play, pause, seek, change volume, mute or stop what is on the TV.
 #[tauri::command]
 pub fn playback_control(state: State<'_, AppState>, action: String, value: Option<f64>) -> Result<(), String> {
-    let mut session = state.session.lock().unwrap();
+    let session = state.session.lock().unwrap();
     let command = match (action.as_str(), value) {
         ("play", _) => Command::Play,
         ("pause", _) => Command::Pause,
@@ -310,9 +325,8 @@ pub fn playback_control(state: State<'_, AppState>, action: String, value: Optio
         ("volume", Some(level)) => Command::SetVolume(level),
         ("mute", Some(muted)) => Command::SetMuted(muted != 0.0),
         ("stop", _) => {
-            if let Some(session) = session.take() {
-                session.stop();
-            }
+            drop(session);
+            state.stop_playback();
             return Ok(());
         }
         _ => return Err(format!("Acción desconocida: {action}")),
@@ -369,7 +383,8 @@ pub async fn browser_report(app: AppHandle, webview: Webview, report: BrowserRep
                 .filter(|frame| matches!(frame.scheme(), "http" | "https"))
                 .unwrap_or_else(|| page_url.clone());
             let cookies = webview.cookies_for_url(url.clone()).ok().and_then(|cookies| {
-                let header: Vec<String> = cookies.iter().map(|cookie| format!("{}={}", cookie.name(), cookie.value())).collect();
+                let header: Vec<String> =
+                    cookies.iter().map(|cookie| format!("{}={}", cookie.name(), cookie.value())).collect();
                 let host = url.host_str()?.to_owned();
                 (!header.is_empty()).then(|| (host, header.join("; ")))
             });

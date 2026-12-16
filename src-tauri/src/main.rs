@@ -18,11 +18,7 @@ use std::sync::Arc;
 use tauri::{webview::WebviewBuilder, window::WindowBuilder, LogicalPosition, LogicalSize, Manager, WebviewUrl};
 
 use crate::{
-    browser::BrowserEvent,
-    commands::AppState,
-    devices::DeviceRegistry,
-    discovery::Discovery,
-    favorites::Favorites,
+    browser::BrowserEvent, commands::AppState, devices::DeviceRegistry, discovery::Discovery, favorites::Favorites,
     proxy::Proxy,
 };
 
@@ -82,11 +78,17 @@ fn main() {
                         page.loading = false;
                     }
                 }),
-                BrowserEvent::Title(title) => commands::update_page(&handle, |page| {
-                    if page.open {
-                        page.title = title;
+                BrowserEvent::Title(title) => {
+                    // Streams are often spotted before the page announces its title.
+                    if handle.state::<AppState>().media.name_untitled(&title) {
+                        commands::emit_media(&handle);
                     }
-                }),
+                    commands::update_page(&handle, |page| {
+                        if page.open {
+                            page.title = title;
+                        }
+                    });
+                }
             })?;
 
             // `rustcast <address>` opens that page (or direct video link) right away.
@@ -113,6 +115,15 @@ fn main() {
             commands::playback_control,
             commands::browser_report,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RustCast");
+        .build(tauri::generate_context!())
+        .expect("error while starting RustCast")
+        .run(|app, event| {
+            // The TV plays through this app's relay, so quitting ends the stream
+            // anyway: stop it cleanly rather than leave the TV showing an error.
+            if let tauri::RunEvent::Exit = event {
+                app.state::<AppState>().stop_playback();
+                // Give the stop command a moment to reach the TV before the process ends.
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        });
 }

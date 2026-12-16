@@ -179,6 +179,18 @@ impl MediaLibrary {
         }
     }
 
+    /// Names the videos found before the page had a title. Returns `true` when
+    /// any of them changed.
+    pub fn name_untitled(&self, title: &str) -> bool {
+        let mut library = self.library.lock().unwrap();
+        let mut changed = false;
+        for item in library.items.iter_mut().filter(|item| item.title.is_empty()) {
+            item.title = title.to_owned();
+            changed = true;
+        }
+        changed && !title.is_empty()
+    }
+
     /// Drops a stream that turned out not to be playable.
     pub fn discard(&self, id: &str) {
         let mut library = self.library.lock().unwrap();
@@ -277,6 +289,20 @@ mod tests {
 
         assert!(library.set_page("https://a.com/watch/2"));
         assert!(library.list().is_empty());
+    }
+
+    #[test]
+    fn videos_found_early_take_the_page_title_once_known() {
+        let library = MediaLibrary::default();
+        library.add(DetectedMedia { title: String::new(), ..media("https://a.com/early.m3u8") });
+        library.add(DetectedMedia { title: "Already named".into(), ..media("https://a.com/late.m3u8") });
+
+        assert!(library.name_untitled("Final en vivo"));
+
+        let titles: Vec<String> = library.list().into_iter().map(|item| item.title).collect();
+        assert_eq!(titles, ["Already named", "Final en vivo"]);
+        // Nothing left to name.
+        assert!(!library.name_untitled("Otro título"));
     }
 
     #[test]

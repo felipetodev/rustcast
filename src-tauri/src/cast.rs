@@ -220,8 +220,7 @@ async fn connect(device: &Device) -> std::io::Result<TlsStream<TcpStream>> {
 }
 
 async fn read_messages(mut reader: ReadHalf<TlsStream<TcpStream>>, incoming: mpsc::UnboundedSender<Incoming>) {
-    loop {
-        let Ok(length) = reader.read_u32().await else { break };
+    while let Ok(length) = reader.read_u32().await {
         if length > MAX_FRAME_BYTES {
             break;
         }
@@ -331,7 +330,9 @@ impl Sender {
                     self.forget_app();
                 }
             }
-            (NS_RECEIVER, "RECEIVER_STATUS") => self.on_receiver_status(parse_receiver_status(&message.payload)).await?,
+            (NS_RECEIVER, "RECEIVER_STATUS") => {
+                self.on_receiver_status(parse_receiver_status(&message.payload)).await?
+            }
             (NS_RECEIVER, "LAUNCH_ERROR") => {
                 self.launching = false;
                 self.pending = None;
@@ -342,12 +343,8 @@ impl Sender {
                     self.on_media_status(media);
                 }
             }
-            (NS_MEDIA, "LOAD_FAILED" | "LOAD_CANCELLED" | "INVALID_REQUEST") => {
-                // A cancelled load means a newer one replaced it.
-                if kind != "LOAD_CANCELLED" {
-                    self.status.fail(CANNOT_PLAY);
-                }
-            }
+            // A cancelled load means a newer one replaced it: not a failure.
+            (NS_MEDIA, "LOAD_FAILED" | "INVALID_REQUEST") => self.status.fail(CANNOT_PLAY),
             _ => {}
         }
         Ok(true)
@@ -499,12 +496,13 @@ mod tests {
 
         let certified = rcgen::generate_simple_self_signed(vec!["chromecast.local".to_owned()]).unwrap();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()));
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![certified.cert.der().clone()], key)
-            .unwrap();
+        let config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![certified.cert.der().clone()], key)
+                .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -551,8 +549,7 @@ mod tests {
                 })
             };
 
-            loop {
-                let Ok(length) = tls.read_u32().await else { break };
+            while let Ok(length) = tls.read_u32().await {
                 let mut body = vec![0u8; length as usize];
                 if tls.read_exact(&mut body).await.is_err() {
                     break;
@@ -599,7 +596,10 @@ mod tests {
         let session = Session::start(device, Arc::new(move |status| drop(status_tx.send(status.clone()))));
 
         // Waits (bounded) for the session to report a given player state.
-        async fn until(statuses: &mut mpsc::UnboundedReceiver<crate::playback::PlaybackStatus>, state: PlayerState) -> crate::playback::PlaybackStatus {
+        async fn until(
+            statuses: &mut mpsc::UnboundedReceiver<crate::playback::PlaybackStatus>,
+            state: PlayerState,
+        ) -> crate::playback::PlaybackStatus {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let status = statuses.recv().await.expect("session ended early");

@@ -82,13 +82,14 @@ async fn cast_loop(registry: Arc<DeviceRegistry>, on_change: OnChange) {
                 if model == "Google Cast Group" {
                     continue;
                 }
-                let name = txt("fn")
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| service.fullname.trim_end_matches(CAST_SERVICE).trim_end_matches('.').to_owned());
+                let name = txt("fn").filter(|name| !name.is_empty()).unwrap_or_else(|| {
+                    service.fullname.trim_end_matches(CAST_SERVICE).trim_end_matches('.').to_owned()
+                });
                 let id = format!("cast:{}", txt("id").unwrap_or_else(|| service.fullname.clone()));
                 ids_by_fullname.insert(service.fullname.clone(), id.clone());
 
-                let device = Device { id, name, model, kind: DeviceKind::Chromecast, ip, port: service.port, dlna: None };
+                let device =
+                    Device { id, name, model, kind: DeviceKind::Chromecast, ip, port: service.port, dlna: None };
                 if registry.upsert(device) {
                     on_change();
                 }
@@ -220,7 +221,11 @@ fn parse_renderer(xml: &str, location: &Url) -> Option<Device> {
     let control_url = |service_type: &str| {
         doc.descendants().filter(|node| node.tag_name().name() == "service").find_map(|service| {
             let child = |name: &str| {
-                service.children().find(|node| node.tag_name().name() == name).and_then(|node| node.text()).map(str::trim)
+                service
+                    .children()
+                    .find(|node| node.tag_name().name() == name)
+                    .and_then(|node| node.text())
+                    .map(str::trim)
             };
             if !child("serviceType")?.contains(service_type) {
                 return None;
@@ -254,7 +259,8 @@ mod tests {
 
     #[test]
     fn reads_location_header_case_insensitively() {
-        let response = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nLocation: http://192.168.1.20:9197/dmr\r\nST: x\r\n\r\n";
+        let response =
+            "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nLocation: http://192.168.1.20:9197/dmr\r\nST: x\r\n\r\n";
         assert_eq!(parse_ssdp_location(response).unwrap().as_str(), "http://192.168.1.20:9197/dmr");
         assert!(parse_ssdp_location("HTTP/1.1 200 OK\r\nST: x\r\n\r\n").is_none());
     }

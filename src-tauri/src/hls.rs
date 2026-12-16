@@ -273,7 +273,8 @@ mod tests {
         let live_ts = inspect_playlist("#EXTM3U\n#EXTINF:2,\nseg1.ts\n", &base);
         assert!(live_ts.live && !live_ts.fmp4 && !live_ts.is_master);
 
-        let vod_fmp4 = inspect_playlist("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nseg1.m4s\n#EXT-X-ENDLIST\n", &base);
+        let vod_fmp4 =
+            inspect_playlist("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nseg1.m4s\n#EXT-X-ENDLIST\n", &base);
         assert!(!vod_fmp4.live && vod_fmp4.fmp4);
     }
 
