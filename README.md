@@ -1,8 +1,14 @@
-# RustCast
+<h1 align="center">RustCast</h1>
 
-A desktop app, written in Rust, to watch web video on your TV. Open a site in the
-built-in browser (Twitch, Kick, any page with a video player), let RustCast spot
-the stream, pick a TV on your network and send it there.
+<p align="center">
+  A desktop app, written in Rust, to watch web video on your TV. Open a site in the
+  built-in browser (Twitch, Kick, any page with a video player), let RustCast spot
+  the stream, pick a TV on your network and send it there.
+</p>
+
+<p align="center">
+  <img alt="rustcast-tv" src="https://github.com/user-attachments/assets/4cc38061-a397-4833-a889-6fbdba3c630c" />
+</p>
 
 - **Finds TVs on the local network**: Google Cast devices (Chromecast, Google TV,
   Android TV) through mDNS, and DLNA/UPnP renderers (Samsung, LG, Sony…) through SSDP.
