@@ -9,6 +9,9 @@
   const isTop = window.top === window;
   const nativeFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
   const reported = new Set();
+  // Set on pages whose stream the app looks up itself (see the end of this
+  // file). Whatever else plays there is decoration, not the video of the page.
+  let ownsPageVideo = false;
 
   // ---- Reporting -----------------------------------------------------------
 
@@ -56,6 +59,7 @@
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
     const kind = kindOf(url, contentType);
     if (!kind || (kind === 'file' && !direct)) return;
+    if (ownsPageVideo && !key) return;
     if (reported.has(url.href)) return;
     reported.add(url.href);
     send({ type: 'media', url: url.href, contentType: contentType || null, frameUrl: location.href, key: key || null });
@@ -135,7 +139,8 @@
 
     // A frame reporting a stream it found.
     const report = data.__rustcast;
-    if (isTop && report && report.type === 'media' && typeof report.url === 'string' && report.url.length < 8192) {
+    const wanted = isTop && !ownsPageVideo;
+    if (wanted && report && report.type === 'media' && typeof report.url === 'string' && report.url.length < 8192) {
       deliver(
         {
           type: 'media',
@@ -154,6 +159,8 @@
   // ---- Sites whose players hide their requests ----------------------------
   // Twitch and Kick play through a web worker, which page scripts cannot
   // observe, so the stream URL is requested the same way their players do.
+  // On those pages that stream is the only video offered: channels overlay
+  // animated stickers, alerts and adverts that are videos too.
 
   const TWITCH_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko'; // Twitch's own public web client id
   const TWITCH_QUERY =
@@ -176,6 +183,7 @@
     } else {
       return;
     }
+    ownsPageVideo = true;
     const response = await nativeFetch('https://gql.twitch.tv/gql', {
       method: 'POST',
       headers: { 'Client-ID': TWITCH_CLIENT_ID, 'Content-Type': 'text/plain;charset=UTF-8' },
@@ -206,6 +214,7 @@
 
   async function resolveKick(parts) {
     if (parts.length !== 1 || NOT_CHANNELS.has(parts[0].toLowerCase())) return;
+    ownsPageVideo = true;
     const response = await nativeFetch(`/api/v2/channels/${encodeURIComponent(parts[0])}`, {
       headers: { Accept: 'application/json' },
     });
@@ -220,6 +229,7 @@
     if (!nativeFetch) return;
     const host = location.hostname;
     const parts = location.pathname.split('/').filter(Boolean);
+    ownsPageVideo = false;
     if (parts.length === 0) return;
     let resolving = null;
     if (/(^|\.)twitch\.tv$/.test(host)) resolving = resolveTwitch(parts);
