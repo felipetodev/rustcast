@@ -231,16 +231,21 @@ impl MediaLibrary {
         }
     }
 
-    /// Names the videos found before the page had a title. Returns `true` when
-    /// any of them changed.
-    pub fn name_untitled(&self, title: &str) -> bool {
+    /// Gives the listed videos the title of their page, which is often known
+    /// only after they were found: streams are spotted before the page has a
+    /// title, and single-page sites keep the previous page's title for a while.
+    /// Returns `true` when any of them changed.
+    pub fn retitle(&self, title: &str) -> bool {
+        if title.is_empty() {
+            return false;
+        }
         let mut library = self.library.lock().unwrap();
         let mut changed = false;
-        for item in library.items.iter_mut().filter(|item| item.title.is_empty()) {
+        for item in library.items.iter_mut().filter(|item| item.title != title) {
             item.title = title.to_owned();
             changed = true;
         }
-        changed && !title.is_empty()
+        changed
     }
 
     /// Drops a stream that turned out not to be playable.
@@ -383,17 +388,18 @@ mod tests {
     }
 
     #[test]
-    fn videos_found_early_take_the_page_title_once_known() {
+    fn videos_follow_the_title_of_their_page() {
         let library = MediaLibrary::default();
         library.add(DetectedMedia { title: String::new(), ..media("https://a.com/early.m3u8") });
-        library.add(DetectedMedia { title: "Already named".into(), ..media("https://a.com/late.m3u8") });
+        library.add(DetectedMedia { title: "Previous channel".into(), ..media("https://a.com/late.m3u8") });
 
-        assert!(library.name_untitled("Final en vivo"));
+        assert!(library.retitle("Final en vivo"));
 
         let titles: Vec<String> = library.list().into_iter().map(|item| item.title).collect();
-        assert_eq!(titles, ["Already named", "Final en vivo"]);
-        // Nothing left to name.
-        assert!(!library.name_untitled("Otro título"));
+        assert_eq!(titles, ["Final en vivo", "Final en vivo"]);
+        // Nothing left to rename, and a page without a title renames nothing.
+        assert!(!library.retitle("Final en vivo"));
+        assert!(!library.retitle(""));
     }
 
     #[test]

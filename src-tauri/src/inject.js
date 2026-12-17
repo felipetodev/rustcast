@@ -184,6 +184,7 @@
       return;
     }
     ownsPageVideo = true;
+    const page = location.href;
     const response = await nativeFetch('https://gql.twitch.tv/gql', {
       method: 'POST',
       headers: { 'Client-ID': TWITCH_CLIENT_ID, 'Content-Type': 'text/plain;charset=UTF-8' },
@@ -191,7 +192,9 @@
     });
     const data = (await response.json()).data || {};
     const token = variables.isVod ? data.videoPlaybackAccessToken : data.streamPlaybackAccessToken;
-    if (!token) return;
+    // The answer can arrive after moving on to another channel: it is not
+    // the stream of the page being shown any more.
+    if (!token || location.href !== page) return;
     const query = new URLSearchParams({
       client_id: TWITCH_CLIENT_ID,
       token: token.value,
@@ -215,11 +218,13 @@
   async function resolveKick(parts) {
     if (parts.length !== 1 || NOT_CHANNELS.has(parts[0].toLowerCase())) return;
     ownsPageVideo = true;
+    const page = location.href;
     const response = await nativeFetch(`/api/v2/channels/${encodeURIComponent(parts[0])}`, {
       headers: { Accept: 'application/json' },
     });
     if (!response.ok) return;
     const channel = await response.json();
+    if (location.href !== page) return;
     if (channel && typeof channel.playback_url === 'string') {
       found(channel.playback_url, { contentType: 'application/vnd.apple.mpegurl', key: `kick:${parts[0].toLowerCase()}` });
     }

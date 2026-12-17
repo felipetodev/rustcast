@@ -84,8 +84,8 @@ fn main() {
                     }
                 }),
                 BrowserEvent::Title(title) => {
-                    // Streams are often spotted before the page announces its title.
-                    if handle.state::<AppState>().media.name_untitled(&title) {
+                    // The videos listed belong to this page: they take its title.
+                    if handle.state::<AppState>().media.retitle(&title) {
                         commands::emit_media(&handle);
                     }
                     commands::update_page(&handle, |page| {
