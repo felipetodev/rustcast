@@ -131,6 +131,65 @@ function setPanel(open) {
   syncBrowserBounds();
 }
 
+// The panel's width is dragged from its left edge and kept between launches.
+const PANEL_WIDTH = { initial: 340, min: 280, max: 640, stageMin: 320, step: 16 };
+
+function setPanelWidth(width, save = true) {
+  const most = Math.max(PANEL_WIDTH.min, Math.min(PANEL_WIDTH.max, window.innerWidth - PANEL_WIDTH.stageMin));
+  const fitted = Math.round(Math.min(most, Math.max(PANEL_WIDTH.min, width)));
+  document.documentElement.style.setProperty('--panel-width', `${fitted}px`);
+  $('panel-resizer').setAttribute('aria-valuenow', String(fitted));
+  if (save) localStorage.setItem('panel-width', String(fitted));
+}
+
+function panelWidth() {
+  return $('panel').getBoundingClientRect().width;
+}
+
+function setUpPanelResizer() {
+  const resizer = $('panel-resizer');
+  resizer.setAttribute('aria-valuemin', String(PANEL_WIDTH.min));
+  resizer.setAttribute('aria-valuemax', String(PANEL_WIDTH.max));
+  setPanelWidth(Number(localStorage.getItem('panel-width')) || PANEL_WIDTH.initial, false);
+
+  // A press must not leave the edge focused: its focus mark is for the keyboard.
+  resizer.addEventListener('mousedown', (event) => event.preventDefault());
+
+  // Where on the edge it was grabbed, so the edge does not jump to the pointer.
+  let grip = 0;
+  resizer.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    // Keeps the drag coming here while the pointer is over the embedded browser.
+    resizer.setPointerCapture(event.pointerId);
+    resizer.classList.add('dragging');
+    grip = panelWidth() - (window.innerWidth - event.clientX);
+  });
+  resizer.addEventListener('pointermove', (event) => {
+    if (resizer.hasPointerCapture(event.pointerId)) setPanelWidth(window.innerWidth - event.clientX + grip, false);
+  });
+  const finish = (event) => {
+    if (!resizer.hasPointerCapture(event.pointerId)) return;
+    resizer.releasePointerCapture(event.pointerId);
+    resizer.classList.remove('dragging');
+    setPanelWidth(panelWidth());
+  };
+  resizer.addEventListener('pointerup', finish);
+  resizer.addEventListener('pointercancel', finish);
+  resizer.addEventListener('lostpointercapture', () => resizer.classList.remove('dragging'));
+  resizer.addEventListener('dblclick', () => setPanelWidth(PANEL_WIDTH.initial));
+  resizer.addEventListener('keydown', (event) => {
+    const steps = { ArrowLeft: PANEL_WIDTH.step, ArrowRight: -PANEL_WIDTH.step };
+    if (event.key === 'Home') setPanelWidth(PANEL_WIDTH.max);
+    else if (event.key === 'End') setPanelWidth(PANEL_WIDTH.min);
+    else if (steps[event.key]) setPanelWidth(panelWidth() + steps[event.key]);
+    else return;
+    event.preventDefault();
+  });
+  // A narrower window may leave less room than the width that was chosen.
+  window.addEventListener('resize', () => setPanelWidth(Number(localStorage.getItem('panel-width')) || PANEL_WIDTH.initial, false));
+}
+
 async function openAddress(input) {
   const outcome = await run('navigate', { input });
   if (outcome === 'media') {
@@ -545,6 +604,8 @@ listen('page', ({ payload }) => {
   renderPage();
   if (wasOpen !== payload.open) renderMedia();
 });
+
+setUpPanelResizer();
 
 (async () => {
   const snapshot = await invoke('get_state');

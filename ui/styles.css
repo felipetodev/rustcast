@@ -10,6 +10,7 @@
   --danger: #ff6b6b;
   --ok: #4cd08a;
   --toolbar-height: 52px;
+  /* Set by the interface: the panel can be resized. */
   --panel-width: 340px;
   color-scheme: dark;
 }
@@ -312,6 +313,36 @@ h2 {
 
 /* ---- Side panel ---- */
 
+/* The panel's left edge, which is dragged to resize it. The embedded browser
+   covers everything to its left, so it is grabbed from the panel's side. */
+#panel-resizer {
+  position: relative;
+  z-index: 1;
+  flex: 0 0 1px;
+  background: var(--border);
+  cursor: col-resize;
+  outline: none;
+  touch-action: none;
+  transition: background 0.2s ease, box-shadow 0.2s ease;
+}
+
+#panel-resizer::after {
+  content: "";
+  position: absolute;
+  inset: 0 -6px 0 0;
+}
+
+/* Hovering only changes the cursor: the embedded browser is a separate view,
+   so a hover mark would stay on after the pointer moved onto it. */
+#panel-resizer:is(.dragging, :focus-visible) {
+  background: var(--accent);
+  box-shadow: 1px 0 0 var(--accent);
+}
+
+body.panel-closed #panel-resizer {
+  display: none;
+}
+
 #panel {
   position: relative;
   flex: 0 0 var(--panel-width);
@@ -321,7 +352,6 @@ h2 {
   flex-direction: column;
   min-height: 0;
   background: var(--surface);
-  border-left: 1px solid var(--border);
 }
 
 body.panel-closed #panel {
