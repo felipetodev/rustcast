@@ -7,6 +7,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/felipetodev/rustcast/releases/latest"><b>Download for macOS</b></a>
+</p>
+
+<p align="center">
   <img alt="rustcast-tv" src="https://github.com/user-attachments/assets/4cc38061-a397-4833-a889-6fbdba3c630c" />
 </p>
 
